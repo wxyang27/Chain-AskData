@@ -6,7 +6,7 @@
 
 一句话讲：
 
-> 这个项目不是让大模型直接写 SQL，而是用 Plan-and-Execute + Reflection 的范式，把业务问题理解、schema 检索、语义层映射、查询规划、SQL 生成、安全校验、执行反馈和多轮记忆串成一个可控的问数 Agent。
+> 这个项目不是让大模型直接写 SQL，而是用 Plan-and-Execute + Reflection 的范式，把业务问题理解、schema 检索、语义层映射、查询规划、SQL 生成、安全校验、执行反馈、多轮记忆和失败回灌串成一个可控的问数 Agent。
 
 业务目标是三件事：
 
@@ -22,7 +22,7 @@
 
 所以我先把项目定位成业务驱动，而不是模型驱动。我们每周和业务部门开指标评审会，把核心指标、衍生指标、确认口径、数据源和 SQL 口径沉淀到[【经营管理中心】数据字典](https://soyoung.feishu.cn/sheets/WQRbsbh0QhEfuPt6onHcGcHbnGh)，同时整理[数据小课堂 · 连锁数仓表地图](https://soyoung.feishu.cn/docx/CoWrdfPYioN3ZxxSWKbcG4EGnKf)，补充易混淆字段和表关系。基于这些知识资产，我搭建了 AskData Agent：用户在 CLI、Web 或飞书里提问后，系统先做短期记忆补全和语义层解析，再通过混合检索召回指标和 schema，生成 QueryPlanCoT 和 SQL，经过 Safety Gate、执行、结果校验和修复回退后返回结果。
 
-目前项目已经跑通了从自然语言取数到 SQL 生成和飞书返回的端到端链路，并建立了评测体系。最近一次短期记忆 P0 评测 12 个 case、34 轮对话通过率 100%，P1 复杂追问 4 个 case、8 轮通过率 100%；LLM SQL 在 P0 前 10 条样本上的采纳率也从 60% 提升到 80%。我也清楚当前不足：还缺后训练、标准 MCP 路由协议和更完整的长期记忆，所以后续规划是补语义层、reflection、权限治理和反馈数据闭环。
+目前项目已经跑通了从自然语言取数到 SQL 生成和飞书返回的端到端链路，并建立了评测体系。最近一次短期记忆 P0 评测 12 个 case、34 轮对话通过率 100%，P1 复杂追问 4 个 case、8 轮通过率 100%；LLM SQL 在 P0 前 10 条样本上的采纳率也从 60% 提升到 80%。近期又把 Reflection 从结果校验扩展成标准失败类型、语义重建、修复策略和 eval 回灌候选；飞书端也补了当前模式、SQL 折叠、趋势/对比可视化、反馈标签和 LLM SQL 未采纳原因的人话展示。最近一次真实飞书试用中发现短期记忆会把完整新问题误判为追问，我没有推翻框架，而是在 Memory Resolution 前补了独立问题边界识别，避免历史城市/大区过滤条件污染新问题。当前不足主要是还缺后训练、标准 MCP 路由协议、更完整的长期记忆和线上权限治理。
 
 ## 3. 面试展开版
 
@@ -151,11 +151,11 @@ User Question
    当前支持 `disabled / mock / sqlite / maxcompute`。执行请求携带 `database`，默认只暴露 `soyoung_dw`。这是一版轻量数据库 MCP 路由思想：模型只能在能力清单中规划，执行层根据注册 executor 路由；还没有升级成标准 MCP Server。
 
 9. Reflection
-   执行后做 Result Validation，检查空结果、列缺失、金额/人数全 NULL、TOP 形态和用户约束保真。失败后进入静态修复或模板兜底，并把失败原因写入 trace。
+   执行后做 Result Validation，检查空结果、列缺失、金额/人数全 NULL、TOP 形态和用户约束保真。失败后先通过 FailureTaxonomy 归因为 `semantic_mapping_error`、`sql_schema_error`、`sql_dialect_error`、`execution_error`、`result_validation_gap` 等稳定类型，再由 RepairPolicy 选择语义重建、静态修复或模板兜底，并把失败样例写入 eval 回灌候选。
 
 ### 4.3 近期工程迭代
 
-近期最核心的迭代是短期记忆和语义层。
+近期迭代没有改变整体框架，仍然沿着“记忆 -> 语义 -> 检索 -> 规划 -> SQL -> 校验 -> Reflection”的主线做增强。核心变化是把原来相对松散的执行反馈，工程化成可归因、可修复、可回灌的闭环。
 
 **STAR 1：短期记忆**
 
@@ -163,6 +163,13 @@ User Question
 **Task：** 需要让系统理解当前追问是在继承上一轮，并明确修改了什么。
 **Action：** 我引入 `FollowUpDelta`，把追问解析成结构化动作，而不是把历史问题和当前问题拼成字符串。CLI 输出 `delta`，便于调试和评测。
 **Result：** P0 memory eval 12 个 case、34 轮全部通过；P1 复杂追问 4 个 case、8 轮全部通过，resolved、memory、selected、SQL constraints 均为 100%。
+
+**补充迭代：追问边界收紧**
+
+**Situation：** 飞书试用时，用户回复里问“昨天奇迹胶原核销收入”，这其实已经是完整问题，但系统误继承上一轮“华北大区”，展示成“昨天华北大区核销收入”。
+**Task：** 需要保留“那上海呢 / top3 / 本月”这类追问能力，同时避免完整新问题被历史上下文污染。
+**Action：** 我没有关闭 memory，而是在追问补全前增加独立问题判别：当前问题如果已具备“时间 + 指标 + 明确业务范围/分组范围”，就按 standalone question 处理，不进入继承。明确业务范围包括品项、城市、大区、门店、渠道、整体，也包括“各门店/各城市/各品项”和 TOPN 排名范围。
+**Result：** 新增回归 case：上一轮“本周华北大区核销收入”，当前问“昨天奇迹胶原核销收入”，系统不使用 memory，resolved question 保持原问题；同时原有追问测试仍通过。这次体现的是框架内迭代：主链路不变，只收紧 Memory Resolution 的继承边界。
 
 **STAR 2：语义层**
 
@@ -177,6 +184,20 @@ User Question
 **Task：** 需要让 LLM SQL 可以参与，但不能盲信。
 **Action：** 我将 QueryPlanCoT、SchemaGraph、SemanticContract 和 Safety Gate 串起来，LLM SQL 只有通过门禁、执行层和结果校验才会被采纳；失败时走静态修复或模板兜底。
 **Result：** 在 P0 前 10 条样本上，LLM SQL 采纳从 6/10 提升到 8/10，采纳率从 60% 提升到 80%，剩余失败也能归因到 `ORDER BY` 缺 `LIMIT`、占比除法缺 `NULLIF` 等明确问题。
+
+**STAR 4：Reflection 工程化**
+
+**Situation：** 以前结果校验发现问题后，只能笼统地说“需要修复或回退”，不利于解释失败位置，也不利于把真实失败沉淀到评测集。
+**Task：** 需要把失败从日志字符串变成稳定类型，让每类失败对应清晰的修复策略和评测回灌路径。
+**Action：** 我把 Reflection 拆成 `FailureTaxonomy -> RepairPolicy -> Repair/Backfill`。例如口径错配归为 `semantic_mapping_error`，优先按 `SemanticContract.template_id` 重新生成 SQL；字段错误归为 `sql_schema_error`，优先走 SchemaGraph 和静态修复；结果为空或列异常归为 `result_validation_gap`，进入人工复核和 eval backfill candidate。
+**Result：** Reflection 不再只是“执行后检查”，而是变成了“标准失败类型 -> 修复策略 -> 重新校验 -> eval 回灌候选”的闭环。面试时可以强调：这不是在线自动学习，而是可控的工程闭环，正式 eval 需要人工审核后晋级。
+
+**STAR 5：飞书入口轻量产品化**
+
+**Situation：** 业务同事不适合只看一段 SQL，需要知道系统当前是规则模板还是 LLM SQL、有没有真实执行，以及结果是否能直接读懂。
+**Task：** 飞书入口要承担“试用入口 + 演示入口”的作用，把 Pipeline 结果以数据产品形式呈现。
+**Action：** 我在飞书卡片中补充处理状态、当前模式、SQL 折叠、TOP 排名图表、趋势/对比图表和反馈标签。趋势类问题可以展示近 6 月城市收入走势，并补充总收入、月均、TOP 城市和日期范围；对比类问题可以按城市或大区展示分组柱状图。
+**Result：** 飞书机器人不是完整 BI，但已经形成轻量数据产品形态：自然语言输入、过程状态透明、SQL 可展开、结果可视化、反馈可回流。LLM SQL 未采纳时，用户侧展示“时间条件没有按业务日期口径生成 / 使用了知识库未确认的字段”等中文原因，工程侧仍保留原始 validation code 进入 trace，方便排查。卡片按钮依赖飞书 card action callback，试用阶段可降级为同事回复 `口径不对/字段不对/结果异常/SQL报错` 文本标签，核心闭环仍然成立。
 
 ## 5. Agent 怎么讲
 
@@ -219,7 +240,10 @@ User Question
    LLM 可以生成候选 SQL，但必须通过 Safety Gate、执行和结果校验，失败后有 repair/fallback。
 
 7. 可落地到业务入口
-   已接入飞书 CatData 机器人，符合业务同事真实工作场景。
+   已接入飞书 CatData 机器人，支持状态展示、SQL 折叠、排名/趋势/对比可视化和反馈标签，符合业务同事真实工作场景。
+
+8. Reflection 可回灌
+   将执行失败、结果校验失败和同事反馈统一成 failure type，再生成 eval backfill candidate，经过人工审核后晋级正式评测集。
 
 ## 7. 当前不足
 
@@ -268,13 +292,13 @@ User Question
 
 1. 记忆只存在进程内，服务重启后会丢失。
 2. 只保存最近 3 轮，没有做摘要压缩。
-3. 当前主要覆盖高频追问，对复杂复合追问仍在补，例如“不要大区，看各门店”。
+3. 当前主要覆盖高频追问和部分复合追问，已补独立问题误继承防护，但仍需要继续沉淀更多真实飞书对话，例如引用历史卡片后突然问完整新问题、删除过滤再新增维度、从门店切到整体等。
 4. 没有长期用户偏好和组织级口径记忆。
 
 后续可以分三层：
 
 1. 短期记忆
-   继续完善滑动窗口和摘要压缩，稳定处理换指标、换维度、删过滤、看整体等追问。
+   继续完善滑动窗口、独立问题边界识别和摘要压缩，稳定处理换指标、换维度、删过滤、看整体、引用回复后新开问题等真实对话。
 
 2. 长期记忆
    保存用户常用部门、常看指标、常看门店、常用输出形式。比如经营分析同事常看门店维度，战略咨询同事常看趋势和对比。
@@ -295,7 +319,7 @@ User Question
    在 3 轮短期记忆基础上增加摘要压缩和长期用户偏好，让系统能记住不同业务同事常看的指标、门店、部门和输出习惯。
 
 3. 第三阶段：Reflection 增强
-   将 Safety Gate、执行失败、结果校验失败、用户反馈统一归因，沉淀为修复规则、评测 case 和后训练数据。
+   在已完成 failure taxonomy、semantic rebuild、repair policy 和 eval backfill candidate 的基础上，继续补充更多真实失败样例，把 Safety Gate、执行失败、结果校验失败和用户反馈沉淀为修复规则、评测 case 和后训练数据。
 
 4. 第四阶段：权限和身份治理
    根据发送人的部门、角色、权限范围返回差异化回答，避免无权限数据被查询或展示。
@@ -304,7 +328,7 @@ User Question
    把 schema 检索、指标查询、SQL 校验、ODPS 执行封装成标准 MCP 工具，支持飞书机器人、Web 页面和其他 Agent 复用。
 
 6. 第六阶段：业务运营化
-   收集业务语义习惯和许愿需求，例如占比、趋势、对比、异常归因；飞书卡片支持可选输出明细表或飞书表格链接，帮助业务团队二次分析。
+   收集业务语义习惯和许愿需求，例如占比、趋势、对比、异常归因；飞书卡片继续增强结果可视化和可选明细表输出，例如生成飞书表格文档链接，帮助业务团队二次分析。
 
 7. 第七阶段：后训练闭环
    用真实问题、标准 SQL、人工修复、执行反馈和用户采纳情况探索 SFT、偏好优化或小模型蒸馏。
@@ -347,14 +371,20 @@ Text2SQL 的 schema 检索要求比普通文档 RAG 更高。关键词检索适�
 
 我做了专门的 memory follow-up eval，不只看单轮 SQL。评测会检查补全问题、是否使用记忆、继承轮次、模板路由和 SQL 关键约束。当前 P0 有 12 个 case、34 轮，P1 有 4 个 case、8 轮，最近一次本地验证 resolved、memory、selected、SQL constraints 都是 100%。
 
+### 怎么避免短期记忆错误继承？
+
+短期记忆不是所有短句都继承历史。我在 memory resolution 前加了独立问题边界判断：如果当前问题已经有时间、指标和明确业务范围，就优先当作新问题处理。比如“昨天奇迹胶原核销收入”已经包含时间“昨天”、指标“核销收入”和品项范围“奇迹胶原”，所以不会继承上一轮的“华北大区”。相反，“那上海呢”“top3”“本月”这类缺少完整指标或范围的句子，才会进入 `FollowUpDelta`，继承上一轮并做槽位替换。
+
+这次迭代的经验是，问数 Agent 的 memory 不能只按句子长度或关键词判断，否则很容易出现上下文污染。更稳的做法是先判断当前问题是否已经槽位完整，再决定是否使用历史状态。
+
 ### 当前项目最大的不足是什么？
 
-我认为主要有三个：第一，语义层还不完整，非收入类指标如核销服务点、待核销服务点还需要继续补；第二，还没有标准 MCP Server，只是轻量能力边界和数据库路由；第三，还没有后训练，真实问答和修复轨迹还需要继续沉淀成训练数据。
+我认为主要有三个：第一，语义层还不完整，非收入类指标如核销服务点、待核销服务点还需要继续补；第二，还没有标准 MCP Server，只是轻量能力边界和数据库路由；第三，还没有后训练，真实问答、修复轨迹和同事反馈虽然已经能进入 eval 回灌候选，但还需要继续沉淀成高质量训练数据。
 
 ### 如果继续做，你优先做什么？
 
-我会优先做三件事：第一，补齐语义层和长短期记忆，尤其是服务点、趋势、占比、对比这类语义簇；第二，增强 reflection，把执行失败、结果校验失败和用户反馈沉淀成修复规则和评测集；第三，落地权限管理和身份识别，让不同部门、不同角色获得差异化回答，并支持飞书卡片输出明细表链接。
+我会优先做三件事：第一，补齐语义层和长短期记忆，尤其是服务点、趋势、占比、对比这类语义簇；第二，继续扩展 Reflection，把更多执行失败、结果校验失败和用户反馈沉淀成修复规则、评测集和后训练候选；第三，落地权限管理和身份识别，让不同部门、不同角色获得差异化回答，并支持飞书卡片输出明细表链接。
 
 ## 10. 简历表述
 
-数据智能部-数据架构组 AskData Agent 项目：面向经管中心战略咨询、商业分析、经营分析等 20-50 名业务用户的自然语言取数场景，基于连锁业务指标字典、数仓表地图和历史 SQL 构建 Agentic Text2SQL Workflow。项目采用 Plan-and-Execute + Reflection 范式，实现用户意图识别、短期记忆 FollowUpDelta、语义层 SemanticState、Hybrid Schema RAG、SchemaGraph、QueryPlanCoT、模板 SQL + LLM SQL 受控采纳、SQL Safety Gate、MaxCompute 只读执行、Result Validation 和 Repair/Fallback 闭环，并接入飞书 CatData 机器人作为业务入口。项目重点解决跨部门指标口径不一致、基础取数响应慢、数仓知识复用难等问题；通过 Keyword/BM25/Vector/RRF/rerank 提升 schema 召回，通过能力边界和数据库路由降低 SQL 风险，通过 golden eval、schema recall、LLM SQL 采纳率和 memory follow-up eval 持续评估效果。近期短期记忆 P0 评测 12 个 case、34 轮通过率 100%，P1 复杂追问 4 个 case、8 轮通过率 100%，LLM SQL 采纳率从 60% 提升到 80%。
+数据智能部-数据架构组 AskData Agent 项目：面向经管中心战略咨询、商业分析、经营分析等 20-50 名业务用户的自然语言取数场景，基于连锁业务指标字典、数仓表地图和历史 SQL 构建 Agentic Text2SQL Workflow。项目采用 Plan-and-Execute + Reflection 范式，实现用户意图识别、短期记忆 FollowUpDelta、语义层 SemanticState、Hybrid Schema RAG、SchemaGraph、QueryPlanCoT、模板 SQL + LLM SQL 受控采纳、SQL Safety Gate、MaxCompute 只读执行、Result Validation、FailureTaxonomy、Semantic Rebuild、Repair/Fallback 和 eval backfill 闭环，并接入飞书 CatData 机器人作为业务入口，支持状态展示、SQL 折叠、排名/趋势/对比图表和反馈标签。项目重点解决跨部门指标口径不一致、基础取数响应慢、数仓知识复用难等问题；通过 Keyword/BM25/Vector/RRF/rerank 提升 schema 召回，通过能力边界和数据库路由降低 SQL 风险，通过 golden eval、schema recall、LLM SQL 采纳率、memory follow-up eval 和 reflection backfill 持续评估效果。近期短期记忆 P0 评测 12 个 case、34 轮通过率 100%，P1 复杂追问 4 个 case、8 轮通过率 100%，LLM SQL 采纳率从 60% 提升到 80%。

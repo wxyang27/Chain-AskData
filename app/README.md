@@ -79,7 +79,7 @@ schema_graph 负责组织成可用的表字段关系图
 | `sql_generation/` | SQL 生成层，包含确定性模板 SQL 与 LLM SQL |
 | `sql/` | SQL safety gate / validator / repairer |
 | `execution/` | SQL 执行层接口，支持 disabled/mock/sqlite/maxcompute 骨架 |
-| `feedback/` | 执行结果校验与修复策略，把失败反馈转成 repair/fallback 动作 |
+| `reflection/` | 执行结果校验、失败归因与修复策略，把执行反馈转成 reflection/repair/fallback 动作 |
 
 当前策略是双轨：
 

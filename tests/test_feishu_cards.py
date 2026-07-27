@@ -1,7 +1,13 @@
 from decimal import Decimal
 
 from app.feishu_bot.cards import build_processing_card, build_query_card, build_unsupported_card
-from app.models.query import QueryPlan, QueryResponse, ValidationResult
+from app.models.query import (
+    LlmSqlResult,
+    LlmSqlValidation,
+    QueryPlan,
+    QueryResponse,
+    ValidationResult,
+)
 
 
 def test_query_card_uses_horizontal_bar_chart_for_numeric_ranking():
@@ -88,6 +94,94 @@ def test_query_card_formats_sql_block_for_readability():
     assert "\nWHERE a.is_valid" in sql_markdown
     assert "\n  AND a.executed_date" in sql_markdown
     assert "\nGROUP BY b.sy_hospital_name" in sql_markdown
+
+
+def test_query_card_shows_llm_sql_not_adopted_reason():
+    response = QueryResponse(
+        project="chain",
+        question_summary="本周北京核销收入TOP5门店",
+        query_plan=QueryPlan(
+            intent="ranking",
+            business_domain="chain",
+            original_question="本周北京核销收入TOP5门店",
+            metrics=[],
+            llm_enabled=True,
+            llm_adopted=False,
+            llm_fallback_reason="llm_sql_validation_failed:missing_question_filter:city_name",
+        ),
+        sql="SELECT 1",
+        validation=ValidationResult(passed=True),
+        caliber_notes=[],
+        llm_sql="SELECT SUM(exe_income) FROM demo",
+        llm_sql_adopted=False,
+        llm_sql_validation=LlmSqlValidation(
+            passed=False,
+            errors=["missing_question_filter:city_name"],
+        ),
+        llm_sql_detail=LlmSqlResult(generated=True),
+        sql_source="template",
+        execution_enabled=False,
+        execution_mode="disabled",
+        execution_status="skipped",
+    )
+
+    card = build_query_card(response)
+    mode = next(
+        element
+        for element in card["body"]["elements"]
+        if element["tag"] == "markdown" and "当前模式" in element["content"]
+    )
+
+    assert "LLM SQL：已生成，未采纳" in mode["content"]
+    assert "未采纳原因：漏掉了问题中的城市筛选条件" in mode["content"]
+    assert "missing_question_filter:city_name" not in mode["content"]
+
+
+def test_query_card_humanizes_compound_llm_sql_reason():
+    response = QueryResponse(
+        project="chain",
+        question_summary="本月华北核销收入",
+        query_plan=QueryPlan(
+            intent="metric",
+            business_domain="chain",
+            original_question="本月华北核销收入",
+            metrics=[],
+            llm_enabled=True,
+            llm_adopted=False,
+            llm_fallback_reason=(
+                "llm_sql_validation_failed:"
+                "date_semantics:this_month_missing_business_date;"
+                "unknown_field:t.imaginary_income"
+            ),
+        ),
+        sql="SELECT 1",
+        validation=ValidationResult(passed=True),
+        caliber_notes=[],
+        llm_sql="SELECT SUM(t.imaginary_income) FROM demo t",
+        llm_sql_adopted=False,
+        llm_sql_validation=LlmSqlValidation(
+            passed=False,
+            errors=[
+                "date_semantics:this_month_missing_business_date",
+                "unknown_field:t.imaginary_income",
+            ],
+        ),
+        llm_sql_detail=LlmSqlResult(generated=True),
+        sql_source="template",
+        execution_enabled=False,
+        execution_mode="disabled",
+        execution_status="skipped",
+    )
+
+    card = build_query_card(response)
+    mode = next(
+        element
+        for element in card["body"]["elements"]
+        if element["tag"] == "markdown" and "当前模式" in element["content"]
+    )
+
+    assert "未采纳原因：时间条件没有按业务日期口径生成；使用了知识库未确认的字段" in mode["content"]
+    assert "llm_sql_validation_failed" not in mode["content"]
 
 
 def test_unsupported_card_uses_simple_markdown_without_stacked_color_blocks():

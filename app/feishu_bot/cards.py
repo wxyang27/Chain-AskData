@@ -5,6 +5,7 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from app.core.config import settings
 from app.feishu_bot.formatter import (
     BOT_BOUNDARY_TEXT,
     BOT_EXAMPLES,
@@ -40,11 +41,15 @@ def build_query_card(response: QueryResponse) -> Card:
     if status_text:
         elements.append(_plain_markdown(status_text))
 
+    elements.append(_mode_block(response))
+
     if response.sample_rows:
         elements.extend(_result_blocks(response.sample_rows[:5]))
 
     if response.sql:
         elements.append(_sql_block(response.sql))
+
+    elements.append(_feedback_actions(response))
 
     return _base_card(
         title=_one_line(question, 42),
@@ -222,6 +227,127 @@ def _status_text(response: QueryResponse) -> str:
     return "**已生成 SQL，当前为测试模式，未执行真实查询。**"
 
 
+def _mode_block(response: QueryResponse) -> Card:
+    llm_enabled = bool(response.query_plan.llm_enabled)
+    llm_generated = bool(response.llm_sql_detail.generated or response.llm_sql)
+    llm_adopted = bool(response.llm_sql_adopted or response.query_plan.llm_adopted)
+    not_adopted_reason = _llm_sql_not_adopted_reason(response)
+    if not llm_enabled:
+        llm_state = "未启用"
+    elif llm_adopted:
+        llm_state = "已采纳"
+    elif llm_generated:
+        llm_state = "已生成，未采纳"
+    else:
+        llm_state = "启用，未生成"
+    reason_text = _humanize_llm_not_adopted_reason(not_adopted_reason)
+
+    if response.sql_source.startswith("llm"):
+        sql_mode = "LLM SQL"
+    elif response.sql_source == "template_fallback":
+        sql_mode = "规则模板回退"
+    elif "semantic_rebuilt" in response.sql_source:
+        sql_mode = "语义重建"
+    else:
+        sql_mode = "规则模板"
+
+    execution_state = (
+        f"已执行（{response.execution_mode or 'unknown'}）"
+        if response.execution_enabled and response.execution_status == "success"
+        else f"未执行（{response.execution_mode or 'disabled'}）"
+    )
+    if response.execution_enabled and response.execution_status not in {"success", "skipped"}:
+        execution_state = f"{response.execution_status}（{response.execution_mode or 'unknown'}）"
+
+    lines = [
+        "**当前模式**",
+        f"- SQL：{_md(sql_mode)} · `{_md(response.sql_source or 'unknown')}`",
+        f"- LLM SQL：{_md(llm_state)}",
+        f"- 执行：{_md(execution_state)}",
+    ]
+    if llm_enabled and not llm_adopted and reason_text:
+        lines.insert(3, f"- 未采纳原因：{_md(reason_text)}")
+    return _plain_markdown("\n".join(lines))
+
+
+def _llm_sql_not_adopted_reason(response: QueryResponse) -> str:
+    llm_adopted = bool(response.llm_sql_adopted or response.query_plan.llm_adopted)
+    if llm_adopted or (response.sql_source or "").startswith("llm"):
+        return ""
+    if response.query_plan.llm_fallback_reason:
+        return response.query_plan.llm_fallback_reason
+    if response.llm_sql_validation.errors:
+        return "llm_sql_validation_failed:" + ";".join(response.llm_sql_validation.errors[:3])
+    if response.llm_sql_detail.error:
+        return response.llm_sql_detail.error
+    return ""
+
+
+def _humanize_llm_not_adopted_reason(raw_reason: str) -> str:
+    raw_reason = (raw_reason or "").strip()
+    if not raw_reason:
+        return ""
+
+    reason_body = raw_reason
+    if reason_body.startswith("llm_sql_validation_failed:"):
+        reason_body = reason_body.removeprefix("llm_sql_validation_failed:")
+    signals = [part.strip() for part in reason_body.split(";") if part.strip()]
+    if not signals:
+        signals = [raw_reason]
+
+    friendly: list[str] = []
+    for signal in signals:
+        text = _friendly_llm_signal(signal)
+        if text and text not in friendly:
+            friendly.append(text)
+        if len(friendly) >= 2:
+            break
+
+    if not friendly:
+        friendly = ["LLM 生成的 SQL 没有通过口径或安全校验，已自动回退到规则模板"]
+
+    return "；".join(friendly)
+
+
+def _friendly_llm_signal(signal: str) -> str:
+    signal = (signal or "").strip()
+    if not signal:
+        return ""
+    if signal == "llm_sql_not_generated" or signal == "empty_sql":
+        return "LLM 没有生成有效 SQL，已使用规则模板"
+    if signal.startswith("date_semantics:"):
+        return "时间条件没有按业务日期口径生成"
+    if signal.startswith("mc_syntax:"):
+        return "SQL 使用了当前执行引擎不支持的函数或日期写法"
+    if signal.startswith("unknown_field:"):
+        return "使用了知识库未确认的字段"
+    if signal.startswith("unknown_table:"):
+        return "使用了知识库未确认的数据表"
+    if signal.startswith("missing_question_filter:city_name") or signal.startswith("missing_city_filter"):
+        return "漏掉了问题中的城市筛选条件"
+    if signal.startswith("missing_question_filter:standard_name") or signal.startswith("missing_item_filter"):
+        return "漏掉了问题中的品项筛选条件"
+    if signal.startswith("city_filter_should_use_regexp_or_like"):
+        return "城市筛选没有使用模糊匹配，可能无法命中标准城市名"
+    if signal.startswith("item_filter_should_use_regexp_or_like"):
+        return "品项筛选没有使用模糊匹配，可能无法命中标准品项名"
+    if signal.startswith("missing_dp_filter") or signal.startswith("invalid_dp_filter"):
+        return "缺少正确的分区快照条件"
+    if signal.startswith("missing_is_valid_filter"):
+        return "缺少有效核销记录过滤条件"
+    if signal.startswith("missing_executed_date_filter"):
+        return "缺少核销业务日期条件"
+    if signal.startswith("top_n_semantics") or signal.startswith("order_by_without_limit"):
+        return "TOP 排名缺少正确的排序或数量限制"
+    if signal.startswith("business_semantics:"):
+        return "业务指标口径约束未满足"
+    if signal.startswith("division_without_nullif"):
+        return "比率计算缺少除零保护"
+    if signal.startswith("forbidden_statement"):
+        return "SQL 类型不安全，只允许查询语句"
+    return "LLM 生成的 SQL 没有通过口径或安全校验，已自动回退到规则模板"
+
+
 def _result_blocks(rows: list[dict[str, Any]]) -> list[Card]:
     keys = _select_columns(rows)
     if len(keys) >= 2 and _column_type(rows, keys[1]) == "number":
@@ -358,6 +484,82 @@ def _sql_block(sql: str) -> Card:
                 "tag": "markdown",
                 "content": "```sql\n" + _clip(formatted_sql, 3200) + "\n```",
                 "text_size": "notation",
+            }
+        ],
+    }
+
+
+def _feedback_actions(response: QueryResponse) -> Card:
+    question = (
+        response.original_question
+        or response.query_plan.original_question
+        or response.question_summary
+    )
+    resolved_question = response.resolved_question or response.query_plan.original_question or question
+    contract = response.query_plan.semantic_contract
+    base_value = {
+        "action": "reflection_feedback",
+        "question": _clip(question, 240),
+        "resolved_question": _clip(resolved_question, 300),
+        "template_id": response.query_plan.template_id or contract.template_id,
+        "sql_source": response.sql_source or "",
+        "sql_preview": _clip(response.sql or "", 1200),
+    }
+    if not settings.feishu_card_callback_enabled:
+        return _feedback_chips()
+    return {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [
+            {
+                "tag": "column",
+                "width": "auto",
+                "vertical_align": "top",
+                "elements": [_feedback_button("口径不对", "wrong_caliber", base_value)],
+            },
+            {
+                "tag": "column",
+                "width": "auto",
+                "vertical_align": "top",
+                "elements": [_feedback_button("字段不对", "wrong_field", base_value)],
+            },
+            {
+                "tag": "column",
+                "width": "auto",
+                "vertical_align": "top",
+                "elements": [_feedback_button("结果异常", "wrong_result", base_value)],
+            },
+            {
+                "tag": "column",
+                "width": "auto",
+                "vertical_align": "top",
+                "elements": [_feedback_button("SQL报错", "sql_error", base_value)],
+            },
+        ],
+    }
+
+
+def _feedback_chips() -> Card:
+    return _plain_markdown(
+        "反馈：`口径不对`  `字段不对`  `结果异常`  `SQL报错`"
+    )
+
+
+def _feedback_button(text: str, feedback_type: str, base_value: dict[str, Any]) -> Card:
+    value = dict(base_value)
+    value["feedback_type"] = feedback_type
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": text},
+        "type": "default",
+        "width": "default",
+        "size": "small",
+        "value": value,
+        "behaviors": [
+            {
+                "type": "callback",
+                "value": value,
             }
         ],
     }

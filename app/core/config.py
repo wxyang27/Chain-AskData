@@ -104,6 +104,7 @@ class Settings:
     feishu_raw_event_log: bool = _env_bool("FEISHU_RAW_EVENT_LOG", False)
     feishu_include_sql: bool = _env_bool("FEISHU_INCLUDE_SQL", False)
     feishu_card_enabled: bool = _env_bool("FEISHU_CARD_ENABLED", True)
+    feishu_card_callback_enabled: bool = _env_bool("FEISHU_CARD_CALLBACK_ENABLED", False)
     feishu_memory_enabled: bool = _env_bool("FEISHU_MEMORY_ENABLED", True)
     feishu_llm_enabled: bool = _env_bool("FEISHU_LLM_ENABLED", False)
     feishu_execution_mode: str = os.getenv("FEISHU_EXECUTION_MODE", "disabled")
@@ -112,6 +113,19 @@ class Settings:
     feishu_log_table_id: str = os.getenv("FEISHU_LOG_TABLE_ID", "")
     feishu_log_cli: str = os.getenv("FEISHU_LOG_CLI", "lark-cli")
     feishu_log_identity: str = os.getenv("FEISHU_LOG_IDENTITY", "user")
+
+    # --- Reflection eval backfill ---
+    # Keep disabled by default: backfill writes candidate cases for human review,
+    # and should not mutate formal golden eval files automatically.
+    reflection_eval_backfill_enabled: bool = _env_bool("REFLECTION_EVAL_BACKFILL_ENABLED", False)
+    reflection_eval_backfill_path: str = os.getenv(
+        "REFLECTION_EVAL_BACKFILL_PATH",
+        "eval/reflection_backfill_candidates.jsonl",
+    )
+    reflection_feedback_log_path: str = os.getenv(
+        "REFLECTION_FEEDBACK_LOG_PATH",
+        "eval/reflection_feedback_events.jsonl",
+    )
 
 
 settings = Settings()
