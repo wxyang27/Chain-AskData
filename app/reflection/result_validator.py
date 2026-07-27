@@ -1,4 +1,4 @@
-"""Lightweight validation for SQL execution results."""
+"""Lightweight reflection validation for SQL execution results."""
 
 import re
 from dataclasses import dataclass, field

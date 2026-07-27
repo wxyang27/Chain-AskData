@@ -8,7 +8,7 @@ Chain-AskData 是一个面向新氧连锁医美经营分析场景的 **Agentic T
 
 > 这不是一个“让大模型直接写 SQL”的工具，而是一条可观测、可执行、可回退的 Agentic Text2SQL Workflow。
 
-当前链路已经覆盖从短期记忆追问补全、语义层归一、业务问题理解、指标/字段召回、QueryPlanCoT、SQL 生成、安全门禁、MaxCompute 只读执行、结果校验到修复回退的闭环。LLM SQL 默认以受控方式参与：可以生成候选 SQL，但只有通过 Safety Gate、执行层和结果校验后才会被采纳；否则系统会继续使用规则修复或模板 SQL 兜底。飞书 CatData 机器人也已接入，支持私聊/群聊 @ 触发、Card 2.0 图表回复、SQL 折叠展示和运行日志写入飞书多维表格。
+当前链路已经覆盖从短期记忆追问补全、语义层归一、业务问题理解、指标/字段召回、QueryPlanCoT、SQL 生成、安全门禁、MaxCompute 只读执行、结果校验到 Reflection 修复回退的闭环。LLM SQL 默认以受控方式参与：可以生成候选 SQL，但只有通过 Safety Gate、执行层和结果校验后才会被采纳；否则系统会继续使用语义重建、规则修复或模板 SQL 兜底。飞书 CatData 机器人也已接入，支持私聊/群聊 @ 触发、Card 2.0 图表回复、当前模式展示、SQL 折叠、趋势/对比可视化、反馈标签和运行日志写入飞书多维表格。
 
 ---
 
@@ -49,6 +49,7 @@ Chain-AskData 是一个面向新氧连锁医美经营分析场景的 **Agentic T
 
 - 让业务同事用自然语言描述问题，系统自动识别指标、维度、时间范围和过滤条件
 - 支持同一会话内的短追问补全，让“那上海呢”“top3”“本月呢”“支付金额呢”可以继承最近问题的指标、维度、过滤和时间范围
+- 在短期记忆前增加独立问题边界识别，避免“昨天奇迹胶原核销收入”这类完整新问题被错误继承上一轮城市或大区条件
 - 引入轻量语义层，将口语表达映射为 `domain / metrics / dimensions / filters / time_range / top_n / grain` 等结构化状态
 - 通过指标字典、schema 索引和样例 SQL 降低字段幻觉与口径混淆
 - 用 Keyword、BM25、Vector、RRF、Rerank 和闭包补齐组合召回表、字段、指标和关系证据
@@ -56,6 +57,7 @@ Chain-AskData 是一个面向新氧连锁医美经营分析场景的 **Agentic T
 - 采用 Plan-and-Execute + Reflection 范式，把查询规划、工具调用、执行校验和修复回退串成 Agentic Workflow
 - 同时保留模板 SQL、规则修复 SQL、LLM SQL 三种来源，兼顾稳定性、泛化能力和可采纳率
 - 通过 SQL Safety Gate、真实执行、结果校验、修复回退闭环提升返回结果可信度
+- 将 Safety Gate、执行错误、结果校验和用户反馈统一归因为标准 failure type，并沉淀 eval 回灌候选
 - 保留 Pipeline Trace，让每一步可观测、可解释、可复盘
 
 ---
@@ -69,6 +71,7 @@ Chain-AskData 是一个面向新氧连锁医美经营分析场景的 **Agentic T
 - 支持模板 SQL 与 LLM SQL 双路径
 - 支持语义层归一：将“支付金额 / 支付收入 / 收款 / 流水”归一到 `payment_gmv`，将“华北大区 / 华东地区 / 战区”归一到 `area_name`
 - 支持短期记忆 delta：把追问解释为 `set_metrics`、`set_time_range`、`remove_dimensions`、`preserve` 等结构化动作，而不是简单拼接字符串
+- 支持完整问题优先独立解析：当问题已具备“时间 + 指标 + 明确业务范围/分组范围”时，不进入追问继承，降低上下文污染
 
 ### 3.2 Hybrid Schema RAG
 
@@ -128,9 +131,10 @@ maxcompute  通过 PyODPS 只读执行真实 MaxCompute SQL
 
 当前实现是轻量数据库 MCP 路由思想，还不是标准 MCP Server：系统已具备能力清单注入、数据库路由字段和 executor 注册/拒绝机制，但尚未实现 `tools/list`、`tools/call`、resources、prompts 等标准协议能力。
 
-### 3.7 Result Validation / Repair / Fallback
+### 3.7 Reflection / Result Validation / Repair / Fallback
 
 - 校验执行失败、空结果、返回列缺失、金额/人数全 NULL、TOP 形态
+- 将原始错误统一映射为 `semantic_mapping_error`、`sql_schema_error`、`sql_dialect_error`、`execution_error`、`result_validation_gap`、`llm_override_error` 等稳定 failure type
 - 支持字段语义等价：
   - `sy_hospital_name ≈ 门店`
   - `total_income / income / exe_income ≈ 核销收入`
@@ -138,7 +142,10 @@ maxcompute  通过 PyODPS 只读执行真实 MaxCompute SQL
   - 问题有“北京”，SQL 必须保留 `city_name`
   - 问题有“奇迹胶原”，SQL 必须保留 `standard_name`
   - 问题有“TOP5”，SQL 必须 `LIMIT 5`
-- LLM SQL 失败时先规则修复，仍失败再模板兜底
+- 语义错配时优先按 `SemanticContract.template_id` 重新生成 SQL，避免只停留在“策略声明”
+- LLM SQL 失败时按 failure type 选择语义重建、静态修复或模板兜底
+- LLM SQL 未采纳原因对用户展示为中文解释，原始 validation code 保留在 Pipeline Trace 中，兼顾业务可读性和工程排查
+- Reflection 失败样例先写入 candidate，再人工审核晋级到 golden SQL / schema retrieval / memory follow-up eval
 
 ---
 
@@ -170,7 +177,7 @@ maxcompute  通过 PyODPS 只读执行真实 MaxCompute SQL
 │     11. sql_safety_gate     (静态安全门禁)               │
 │     12. execution           (disabled/mock/sqlite/maxcompute) │
 │     13. result_validation   (结果形态校验)               │
-│     14. repair_attempt      (修复 / 模板回退)            │
+│     14. repair_attempt      (failure taxonomy / semantic rebuild / 修复 / 回灌候选) │
 │    → QueryResponse (SQL + caliber + execution + trace)   │
 └─────────────────────────────────────────────────────────┘
 ```
@@ -217,7 +224,9 @@ User Question
   -> Execution Router
        disabled / mock / sqlite / maxcompute(PyODPS)
   -> Reflection
-       Result Validation -> Static Repair -> Safety Gate -> Template Fallback
+       Result Validation -> FailureTaxonomy -> RepairPolicy
+       -> Semantic Rebuild / Static Repair / Template Fallback
+       -> Eval Backfill Candidate
 ```
 
 推荐配置：
@@ -257,9 +266,9 @@ app/
   sql_generation/       SQL 生成层：模板 SQL + LLM SQL
   sql/                  SQL 治理层：validator、safety gate、static repairer
   execution/            SQL 执行层：disabled/mock/sqlite/maxcompute 执行路由
-  feedback/             反馈层：结果校验、失败归因、修复/回退策略
+  reflection/           Reflection 层：结果校验、失败归因、修复/回退、eval 回灌、用户反馈事件
   api/                  API 层：FastAPI 路由，核心入口 /api/query
-  feishu_bot/           飞书入口层：长连接机器人、意图分类、Card 2.0 回复、Base 日志写入
+  feishu_bot/           飞书入口层：长连接机器人、意图分类、Card 2.0 回复、图表展示、反馈标签、Base 日志写入
   web/                  Web 层：轻量调试页面
   answer/               响应组装层：把 PipelineRunResult 组装成 API 返回
   core/                 配置层：环境变量、模型开关、执行模式
@@ -280,7 +289,7 @@ knowledge/
   generated/            批量导入的结构化资产
   generated/indexes/    离线索引 JSON
 
-eval/                   黄金评测集、schema retrieval 评测、评测 runner
+eval/                   黄金评测集、schema retrieval 评测、memory eval、reflection 候选晋级脚本
 tests/                  单元测试与链路测试
 static/                 前端静态资源
 templates/              前端页面模板
@@ -353,6 +362,10 @@ http://127.0.0.1:8000
 短期记忆使用进程内 dict 保存最近 3 轮结构化状态，形成轻量滑动窗口。传入同一个 `session_id` 后，可以支持换品项、换城市、换大区、换渠道、换排名、换时间、换指标域和去掉维度看整体等追问补全。
 
 默认情况下，短追问继承最近一轮；只有用户明确说“回到/还是/刚才第一个/北京那个”等回指表达时，才从窗口中选择更早的匹配轮次。
+
+为了避免上下文污染，当前在追问补全前增加了一层独立问题边界判断：如果当前问题已经具备“时间 + 指标 + 明确业务范围/分组范围”，就按完整新问题处理，不继承上一轮过滤条件。例如上一轮是“本周华北大区核销收入”，下一轮用户问“昨天奇迹胶原核销收入”，系统会识别为独立问题，不会把 `华北大区` 带入；但“那上海呢”“top3”“本月”仍会进入 `FollowUpDelta` 补全。
+
+当前“明确业务范围”包括品项、城市、大区、门店、渠道、整体，也包括“各门店 / 各城市 / 各大区 / 各品项”这类分组范围和 `TOPN` 排名范围。这个判断属于框架内的小迭代：不改变 memory -> semantic -> retrieval -> planning 的主链路，只是在 memory resolution 前收紧是否继承上下文的边界。
 
 ```powershell
 python -m app.memory_cli --session local
@@ -483,6 +496,7 @@ FEISHU_APP_ID=cli_xxx
 FEISHU_APP_SECRET=your_feishu_app_secret
 FEISHU_REPLY_ENABLED=true
 FEISHU_CARD_ENABLED=true
+FEISHU_CARD_CALLBACK_ENABLED=false
 FEISHU_GROUP_REQUIRE_MENTION=true
 FEISHU_RAW_EVENT_LOG=false
 ```
@@ -491,6 +505,7 @@ FEISHU_RAW_EVENT_LOG=false
 
 - `FEISHU_APP_ID` / `FEISHU_APP_SECRET`：飞书应用的 App ID 和 App Secret，必须配置。
 - `FEISHU_CARD_ENABLED=true`：优先使用飞书 Card 2.0 回复；如果卡片发送失败，会自动回退为 Markdown。
+- `FEISHU_CARD_CALLBACK_ENABLED=false`：默认关闭卡片按钮回调，试用阶段用文本反馈标签沉淀 Reflection；如飞书后台 card action callback 配置完整，可开启按钮式反馈。
 - `FEISHU_GROUP_REQUIRE_MENTION=true`：群聊中只有明确 @CatData 时才回复，避免机器人在群里误触发。
 - `FEISHU_RAW_EVENT_LOG=true`：仅用于排查收不到消息、@ 识别等问题，日常建议关闭。
 - 当前为长连接接入，不需要公网域名，也不需要配置 `https://域名/api/lark/events` 回调地址。
@@ -512,7 +527,10 @@ FEISHU_LOG_IDENTITY=user
 CatData 的飞书回复使用 Card 2.0，并针对经营数据场景做了轻量展示：
 
 - TOP/排行类结果：优先用绿色横向条形图展示，长门店名在图表下方以紧凑明细保留。
+- 趋势/对比类结果：支持按月份、城市、大区等维度展示柱状/分组柱状趋势，并补充总收入、月均、TOP 城市、日期范围等摘要指标。
+- 当前模式：展示最终 SQL 来源、LLM SQL 是否生成/采纳、执行模式和执行状态，避免问数结果变成黑盒。
 - SQL：放入 `SQL` 折叠面板，默认收起，并按 `SELECT / FROM / JOIN / WHERE / GROUP BY / ORDER BY / LIMIT` 等关键字格式化换行。
+- 反馈入口：默认展示 `口径不对 / 字段不对 / 结果异常 / SQL报错` 文本反馈标签；同事可回复对应标签进入 Reflection。按钮式反馈依赖飞书 card action callback，作为可选交互形态。
 - 闲聊或非问数问题：返回固定边界话术，说明 CatData 的定位和可支持的问题范围。
 - 卡片发送失败时：自动回退为 Markdown，保证用户仍能收到答案。
 
@@ -537,15 +555,18 @@ LLM SQL
   -> SQL Safety Gate
   -> Execution
   -> Result Validation
-  -> Static / Rule Repair
+  -> Failure Taxonomy
+  -> Semantic Rebuild / Static Repair / Template Fallback
   -> Safety Gate 再校验
-  -> Template Fallback
+  -> Eval Backfill Candidate
 ```
 
 当前项目对 LLM SQL 的兜底不是“失败就回模板”，而是：
 
-1. 先规则修复，尽量保留用户细粒度条件
-2. 再模板兜底，保证系统稳定返回
+1. 先做 failure type 归因，区分语义错配、字段错误、方言错误、执行失败和结果形态异常
+2. 语义错配优先按 SemanticContract 重建 SQL
+3. 字段/语法/约束问题再走规则修复，尽量保留用户细粒度条件
+4. 仍不可用再模板兜底，保证系统稳定返回
 
 典型案例：
 
@@ -632,7 +653,10 @@ SQL Safety Gate
   -> Execution
   -> Result Validation
   -> Repair Attempt
-  -> Static Repair / Template Fallback
+  -> FailureTaxonomy
+  -> RepairPolicy
+  -> Semantic Rebuild / Static Repair / Template Fallback
+  -> Eval Backfill Candidate
 ```
 
 当前校验维度：
@@ -661,11 +685,34 @@ total_income / income / exe_income ≈ 核销收入
 
 失败处理：
 
-1. `RepairPolicy` 归因
-2. `StaticSqlRepairer` 尝试修复
-3. 修复 SQL 重新过 `SqlSafetyGate`
-4. 仍不可用则回退模板 SQL
-5. Pipeline Trace 记录 `result_validation` 和 `repair_attempt`
+1. `FailureTaxonomy` 将原始错误归因为稳定 failure type
+2. `RepairPolicy` 选择修复策略
+3. `semantic_mapping_error` 优先走 `SemanticSqlRebuilder`，按语义契约重新生成 SQL
+4. 字段、方言、约束类问题走 `StaticSqlRepairer`
+5. 修复 SQL 重新过 `SqlSafetyGate`、执行和结果校验
+6. 仍不可用则回退模板 SQL
+7. Pipeline Trace 记录 `result_validation`、`repair_attempt` 和 eval 回灌候选
+
+### 11.1 Reflection eval 回灌
+
+Reflection 不直接修改正式评测集，避免错误样例污染 golden set。当前采用两阶段：
+
+```text
+运行时失败 / 用户反馈
+  -> EvalBackfillCandidate(JSONL)
+  -> 人工审核 status=approved
+  -> promote_reflection_candidates.py
+  -> golden SQL / schema retrieval / memory follow-up eval
+```
+
+晋级脚本：
+
+```powershell
+python eval/promote_reflection_candidates.py --candidate-id REFL_xxx
+python eval/promote_reflection_candidates.py --all --dry-run
+```
+
+这样做的好处是：线上反馈可以进入持续评测，但正式 eval 仍由人工审核把关。
 
 ---
 
@@ -677,14 +724,17 @@ total_income / income / exe_income ≈ 核销收入
 # 快速测试
 pytest tests/ -q --ignore=tests/test_core6_verification.py
 
-# API + 执行层 + 结果校验闭环
+# API + 执行层 + Reflection 闭环
 pytest tests/test_api.py tests/test_execution_layer.py tests/test_feedback_loop.py -q
+
+# Reflection failure taxonomy / semantic rebuild / eval backfill
+pytest tests/test_failure_taxonomy.py tests/test_semantic_rebuilder.py tests/test_eval_backfill.py tests/test_eval_promotion.py -q
 
 # LLM SQL 专项测试
 pytest tests/test_llm_sql.py -v
 
-# 飞书 Card 2.0 展示结构测试
-pytest tests/test_feishu_cards.py -q
+# 飞书 Card 2.0 展示与反馈标签测试
+pytest tests/test_feishu_cards.py tests/test_feishu_feedback.py -q
 ```
 
 ### 12.2 黄金评测集
@@ -809,8 +859,9 @@ table_recall >= 85%
 - Rerank 模型可能受 DashScope 权限影响，未开通时会 fallback 到本地 reranker
 - 当前结果校验偏结构校验，真实数值正确性仍需要业务侧或数据侧进一步验证
 - 当前语义层是轻量实现，已覆盖核销、支付、渠道、新老客、品项、城市、大区、TopN 和常见时间，但还不是完整指标词典
-- 当前短期记忆主要是最近 3 轮结构化滑动窗口，暂未做长期用户偏好、组织级口径记忆和摘要压缩
+- 当前短期记忆主要是最近 3 轮结构化滑动窗口，已加入独立问题边界判断，但暂未做长期用户偏好、组织级口径记忆和摘要压缩
 - 当前 MCP 只实现能力边界和数据库路由思想，还没有抽象为标准 MCP Server
+- 当前飞书反馈默认采用文本标签降级入口；按钮式反馈依赖飞书后台 card action callback 配置，作为可选增强
 - 当前缺乏后训练，真实问答、采纳 SQL、修复轨迹和用户反馈还需要继续沉淀为 SFT / preference 数据
 
 ---
@@ -821,8 +872,8 @@ table_recall >= 85%
 
 - 补齐长短期记忆：在现有 3 轮滑动窗口基础上，补充摘要压缩、用户偏好和组织级指标口径记忆
 - 继续迭代语义层：优先补核销服务点、支付人数、待核销服务点、趋势、占比、对比等指标语义簇
-- 强化 Reflection：把 Safety Gate、执行错误、结果校验失败和用户反馈统一沉淀为可归因、可修复、可评测的闭环
-- 增加更多复杂组合问题到 golden eval 和 memory eval，尤其覆盖“删除过滤 + 新增维度”等复合追问
+- 扩展 Reflection：在已有 failure taxonomy、semantic rebuild 和 eval backfill 基础上，继续补充更多真实失败样例和修复策略
+- 增加更多复杂组合问题到 golden eval 和 memory eval，尤其覆盖“删除过滤 + 新增维度”、独立问题误继承、引用回复上下文等真实飞书对话 case
 - 强化 LLM SQL 的 constraint-aware prompt、Safety Gate 和静态修复，持续提升可采纳率
 
 中期：
@@ -832,7 +883,7 @@ table_recall >= 85%
 - 将 MaxCompute 执行结果进一步接入解释层，支持结果摘要和异常诊断
 - 对 Weighted RRF、DashScope Embedding、DashScope Rerank 做 A/B 评估
 - 在 Capability Context 基础上扩展多数据源注册结构，为 `soyoung_analysis` 等受控数据源预留路由能力，并逐步演进为标准 MCP 工具层
-- 将真实问答日志、最终采用 SQL、修复轨迹和用户反馈沉淀为可复用评测集
+- 将真实问答日志、最终采用 SQL、修复轨迹和用户反馈持续沉淀为可复用评测集和后训练候选数据
 - 飞书卡片支持可选输出明细表，例如生成飞书表格文档链接，便于业务同事二次分析
 
 长期：

@@ -1,0 +1,630 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AskData Agent 面试展示页</title>
+  <style>
+    :root {
+      --ink: #17202a;
+      --muted: #5c6670;
+      --line: #d9e0e7;
+      --paper: #f7f8fa;
+      --panel: #ffffff;
+      --teal: #0f766e;
+      --green: #2f855a;
+      --blue: #2563eb;
+      --amber: #b7791f;
+      --red: #c2410c;
+      --violet: #6d28d9;
+      --shadow: 0 14px 34px rgba(23, 32, 42, 0.08);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--paper);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      line-height: 1.55;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      padding: 14px 28px;
+      border-bottom: 1px solid var(--line);
+      background: rgba(247, 248, 250, 0.94);
+      backdrop-filter: blur(12px);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 240px;
+      font-weight: 750;
+    }
+
+    .mark {
+      width: 34px;
+      height: 34px;
+      display: grid;
+      place-items: center;
+      color: #ffffff;
+      background: var(--teal);
+      border-radius: 8px;
+      font-weight: 800;
+    }
+
+    nav {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+      padding: 7px 10px;
+      border-radius: 6px;
+      font-size: 14px;
+    }
+
+    nav a:hover {
+      color: var(--ink);
+      background: #e9eef2;
+    }
+
+    main {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 28px;
+    }
+
+    .hero {
+      padding: 30px 0 24px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.25fr) minmax(300px, 0.75fr);
+      gap: 28px;
+      align-items: end;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 42px;
+      line-height: 1.12;
+      letter-spacing: 0;
+    }
+
+    h2 {
+      margin: 0 0 18px;
+      font-size: 26px;
+      letter-spacing: 0;
+    }
+
+    h3 {
+      margin: 0 0 10px;
+      font-size: 18px;
+      letter-spacing: 0;
+    }
+
+    p {
+      margin: 0 0 12px;
+      color: var(--muted);
+    }
+
+    .lead {
+      margin-top: 16px;
+      max-width: 760px;
+      font-size: 17px;
+    }
+
+    .hero-panel {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      box-shadow: var(--shadow);
+      padding: 18px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+    }
+
+    .kpi {
+      min-height: 92px;
+      padding: 14px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fbfcfd;
+    }
+
+    .kpi strong {
+      display: block;
+      font-size: 26px;
+      line-height: 1.15;
+      color: var(--teal);
+    }
+
+    .kpi span {
+      display: block;
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    section {
+      margin: 26px 0;
+      padding: 28px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      box-shadow: var(--shadow);
+    }
+
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 18px;
+      align-items: flex-start;
+      margin-bottom: 18px;
+    }
+
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 999px;
+      background: #edf7f5;
+      color: var(--teal);
+      font-size: 13px;
+      white-space: nowrap;
+    }
+
+    .flow {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(120px, 1fr));
+      gap: 12px;
+      margin-top: 20px;
+    }
+
+    .split .flow {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .node {
+      min-height: 108px;
+      padding: 14px;
+      border: 1px solid var(--line);
+      border-top: 5px solid var(--blue);
+      border-radius: 8px;
+      background: #fbfcfd;
+    }
+
+    .node:nth-child(2n) {
+      border-top-color: var(--teal);
+    }
+
+    .node:nth-child(3n) {
+      border-top-color: var(--amber);
+    }
+
+    .node b {
+      display: block;
+      margin-bottom: 6px;
+    }
+
+    .node small {
+      color: var(--muted);
+    }
+
+    .split {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 18px;
+    }
+
+    .panel {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 18px;
+      background: #fbfcfd;
+    }
+
+    .panel.accent {
+      border-left: 5px solid var(--green);
+    }
+
+    .panel.warn {
+      border-left: 5px solid var(--amber);
+    }
+
+    .script {
+      display: grid;
+      grid-template-columns: 180px minmax(0, 1fr);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      overflow: hidden;
+      background: #ffffff;
+    }
+
+    .script div {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .script div:nth-last-child(-n+2) {
+      border-bottom: 0;
+    }
+
+    .script .label {
+      background: #f0f4f8;
+      font-weight: 750;
+      color: var(--ink);
+    }
+
+    .code {
+      font-family: "Cascadia Code", Consolas, monospace;
+      font-size: 13px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      color: #23303c;
+      background: #f5f7f9;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+    }
+
+    .value-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .value {
+      min-height: 176px;
+      padding: 18px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: #fbfcfd;
+    }
+
+    .value strong {
+      display: block;
+      margin-bottom: 8px;
+      font-size: 17px;
+    }
+
+    .value p {
+      font-size: 14px;
+    }
+
+    .talk-track {
+      border-left: 5px solid var(--violet);
+      background: #fbfaff;
+    }
+
+    ul {
+      margin: 10px 0 0;
+      padding-left: 20px;
+      color: var(--muted);
+    }
+
+    li {
+      margin: 6px 0;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      overflow: hidden;
+      border-radius: 8px;
+      font-size: 14px;
+    }
+
+    th, td {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      background: #f0f4f8;
+      color: var(--ink);
+      font-weight: 750;
+    }
+
+    tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .footnote {
+      margin-top: 16px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    @media (max-width: 980px) {
+      .hero,
+      .split {
+        grid-template-columns: 1fr;
+      }
+
+      .flow {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .value-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 640px) {
+      .topbar {
+        align-items: flex-start;
+        flex-direction: column;
+        padding: 14px 18px;
+      }
+
+      nav {
+        justify-content: flex-start;
+      }
+
+      main {
+        padding: 18px;
+      }
+
+      h1 {
+        font-size: 32px;
+      }
+
+      section {
+        padding: 20px;
+      }
+
+      .flow,
+      .value-grid,
+      .kpi-grid,
+      .script {
+        grid-template-columns: 1fr;
+      }
+
+      .script .label {
+        border-bottom: 0;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="mark">A</div>
+      <div>AskData Agent Interview Pack</div>
+    </div>
+    <nav>
+      <a href="#architecture">架构图</a>
+      <a href="#demo">Demo Script</a>
+      <a href="#value">业务价值</a>
+      <a href="#answers">追问口径</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="hero">
+      <div>
+        <h1>把数仓知识产品化成一条受控问数链路</h1>
+        <p class="lead">面向连锁经营分析场景，AskData Agent 不让模型裸写 SQL，而是用指标治理、Schema RAG、QueryPlanCoT、Safety Gate、真实执行和结果校验，构建可解释、可评测、可回退的 Agentic Text2SQL Workflow。</p>
+      </div>
+      <div class="hero-panel">
+        <div class="kpi-grid">
+          <div class="kpi"><strong>151</strong><span>指标资产</span></div>
+          <div class="kpi"><strong>49</strong><span>核心表资产</span></div>
+          <div class="kpi"><strong>100%</strong><span>Memory P1 通过率</span></div>
+          <div class="kpi"><strong>80%</strong><span>LLM SQL 采纳率</span></div>
+        </div>
+      </div>
+    </div>
+
+    <section id="architecture">
+      <div class="section-head">
+        <div>
+          <h2>一页架构图</h2>
+          <p>讲清楚“离线知识构建”和“在线问数执行”两条链路。面试时重点强调：模型只是链路中的生成器，真正的稳定性来自数据资产、检索约束和执行校验。</p>
+        </div>
+        <span class="tag">Architecture</span>
+      </div>
+
+      <div class="split">
+        <div class="panel accent">
+          <h3>离线知识构建</h3>
+          <div class="flow">
+            <div class="node"><b>业务材料</b><small>指标字典、数仓表地图、样例 SQL、reviewed YAML</small></div>
+            <div class="node"><b>标准化</b><small>指标别名、字段口径、表关系、维度枚举</small></div>
+            <div class="node"><b>结构化资产</b><small>metrics、fields、tables、dimensions、playbooks</small></div>
+            <div class="node"><b>索引构建</b><small>keyword、vector、rerank、relation indexes</small></div>
+            <div class="node"><b>ChromaDB</b><small>向量库缓存，支持 semantic recall</small></div>
+            <div class="node"><b>Eval Sets</b><small>golden、memory、schema retrieval cases</small></div>
+          </div>
+        </div>
+
+        <div class="panel warn">
+          <h3>在线问数链路</h3>
+          <div class="flow">
+            <div class="node"><b>User Question</b><small>CLI / Web / 飞书 CatData</small></div>
+            <div class="node"><b>Memory</b><small>FollowUpDelta 补全短追问</small></div>
+            <div class="node"><b>Semantic Layer</b><small>归一 metrics、dimensions、filters</small></div>
+            <div class="node"><b>Hybrid RAG</b><small>Keyword + BM25 + Vector + RRF + Rerank</small></div>
+            <div class="node"><b>Plan & SQL</b><small>QueryPlanCoT + template / LLM SQL</small></div>
+            <div class="node"><b>Reflection</b><small>Safety Gate、Execution、Validation、Repair</small></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel talk-track" style="margin-top: 18px;">
+        <h3>60 秒讲法</h3>
+        <p>我先把连锁经营中的指标口径、表结构、字段别名和样例 SQL 沉淀成 `knowledge/` 资产，再构建 keyword、vector、rerank 等索引。在线链路收到自然语言问题后，先做短期记忆补全和语义归一，再通过 Hybrid Schema RAG 召回可信字段和表，生成 QueryPlanCoT 和 SQL。最终 SQL 必须通过 Safety Gate、执行层和 Result Validation，失败时走静态修复或模板兜底。</p>
+      </div>
+    </section>
+
+    <section id="demo">
+      <div class="section-head">
+        <div>
+          <h2>面试 Demo Script</h2>
+          <p>建议准备 3 个固定问题：一个单轮标准 TopN，一个多轮追问，一个复杂 LLM SQL 受控采纳。每个 demo 都要展示 trace，而不是只展示最终 SQL。</p>
+        </div>
+        <span class="tag">Demo</span>
+      </div>
+
+      <div class="script">
+        <div class="label">Demo 1</div>
+        <div>
+          <b>标准 TopN 问数</b>
+          <p>问题：最近 30 天北京奇迹胶原核销收入 TOP5 门店。</p>
+          <div class="code">看点：semantic_contract 识别 execution_income、city_name、standard_name、sy_hospital_name、top_n=5；SQL 保留 dp、is_valid、executed_date、city_name、standard_name、ORDER BY、LIMIT 5。</div>
+        </div>
+
+        <div class="label">Demo 2</div>
+        <div>
+          <b>短期记忆追问</b>
+          <p>第一轮：本月华北大区核销收入。第二轮：支付金额呢。</p>
+          <div class="code">看点：memory_resolution 识别追问，FollowUpDelta 把指标切换为 payment_gmv，同时继承 this_month_mtd 和 area_name LIKE '%华北%'；语义层再把支付域切到 pay_gmv + pay_date。</div>
+        </div>
+
+        <div class="label">Demo 3</div>
+        <div>
+          <b>LLM SQL 受控采纳</b>
+          <p>问题：2026 年 7 月截至昨日，核销收入 TOP10 门店及其收入占比是多少。</p>
+          <div class="code">看点：LLM 生成候选 SQL 后先过 Safety Gate；如果缺 LIMIT、除法缺 NULLIF、字段不在 SchemaGraph 中，会被拒绝或修复；只有通过门禁和结果校验才会成为 final_sql。</div>
+        </div>
+      </div>
+
+      <div class="split" style="margin-top: 18px;">
+        <div class="panel">
+          <h3>演示顺序</h3>
+          <ul>
+            <li>先展示原始问题和 resolved_question，证明不是简单拼接历史文本。</li>
+            <li>再展示 semantic_contract，说明业务口语如何变成标准指标和字段约束。</li>
+            <li>然后展示 retrieval_trace 和 SchemaGraph，证明 SQL 字段不是模型编造。</li>
+            <li>最后展示 final_sql、sql_source、validation、execution_status。</li>
+          </ul>
+        </div>
+        <div class="panel">
+          <h3>不要这样讲</h3>
+          <ul>
+            <li>不要只说“我用了大模型生成 SQL”。</li>
+            <li>不要把 `/data` 说成业务明细数据，它是向量索引缓存。</li>
+            <li>不要强讲标准 MCP，当前更准确的说法是轻量数据库路由和能力边界。</li>
+            <li>不要只展示成功结果，要说明失败如何被定位和回退。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section id="value">
+      <div class="section-head">
+        <div>
+          <h2>业务价值口径</h2>
+          <p>数据工程岗面试里，价值不只来自“模型回答了问题”，而是来自取数效率、口径治理、知识复用、风险控制和可持续迭代。</p>
+        </div>
+        <span class="tag">Business Value</span>
+      </div>
+
+      <div class="value-grid">
+        <div class="value">
+          <strong>降低重复取数成本</strong>
+          <p>把高频经营问题产品化，让 20-50 名战略咨询、商业分析、经营分析同事能自助完成标准取数。</p>
+        </div>
+        <div class="value">
+          <strong>保证指标口径一致</strong>
+          <p>通过指标字典、语义层和 Safety Gate，稳定区分核销收入、支付 GMV、人数、人次、渠道和品项口径。</p>
+        </div>
+        <div class="value">
+          <strong>释放数仓知识资产</strong>
+          <p>把表结构、字段别名、join key、样例 SQL 从人的经验变成可检索、可校验、可复用的资产。</p>
+        </div>
+        <div class="value">
+          <strong>形成可评测闭环</strong>
+          <p>通过 golden eval、memory eval、schema recall eval 和 prompt A/B，证明每次迭代是否真的改善链路。</p>
+        </div>
+      </div>
+
+      <table style="margin-top: 20px;">
+        <thead>
+          <tr>
+            <th>指标</th>
+            <th>当前证据</th>
+            <th>面试表达</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Memory Eval</td>
+            <td>P1 5 个 case / 13 轮，通过率 100%</td>
+            <td>短追问不是靠拼接上下文，而是结构化继承和槽位替换。</td>
+          </tr>
+          <tr>
+            <td>LLM SQL 采纳</td>
+            <td>P0 前 10 条样本采纳率从 60% 到 80%</td>
+            <td>Prompt 调整用同一批 case 做 A/B，而不是凭感觉。</td>
+          </tr>
+          <tr>
+            <td>Schema Retrieval</td>
+            <td>critical field recall = 1.0，field recall = 0.933</td>
+            <td>Text2SQL 的 RAG 重点是字段精确召回，不是泛泛文档相似度。</td>
+          </tr>
+          <tr>
+            <td>Knowledge Assets</td>
+            <td>151 指标、49 表、134 字段、10 维度</td>
+            <td>项目壁垒在业务知识资产化，而不只是模型调用。</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="answers">
+      <div class="section-head">
+        <div>
+          <h2>高频追问口径</h2>
+          <p>下面这些回答可以直接用于面试里的二次追问。</p>
+        </div>
+        <span class="tag">Q&A</span>
+      </div>
+
+      <div class="split">
+        <div class="panel">
+          <h3>为什么不是直接让模型写 SQL？</h3>
+          <p>因为数仓查询的核心风险不是 SQL 语法，而是业务口径、字段选择、分区过滤和权限边界。我的做法是先用语义层和 Schema RAG 约束上下文，再让模型生成候选 SQL，最后通过 Safety Gate、执行和结果校验决定是否采纳。</p>
+        </div>
+        <div class="panel">
+          <h3>为什么要做 eval？</h3>
+          <p>Agent 链路很容易“看起来能跑”，但无法证明稳定。我把典型业务问题沉淀成 golden case，分别评估 schema 召回、短期记忆、LLM SQL 采纳和安全规则，这样每次改动都有回归保护。</p>
+        </div>
+        <div class="panel">
+          <h3>MCP 怎么讲？</h3>
+          <p>当前不是标准 MCP Server，而是具备 MCP 思想的轻量执行路由：模型只能在暴露的 database 和 executor 能力边界内规划，执行层根据 database 路由，并拒绝未注册能力。后续可以封装成标准 MCP tools。</p>
+        </div>
+        <div class="panel">
+          <h3>当前最大不足是什么？</h3>
+          <p>第一是语义层还需要覆盖更多趋势、占比、对比和服务点类指标；第二是结果校验偏结构正确，数值正确性还需要更多 gold result；第三是长期记忆、权限治理和后训练数据闭环还没完整落地。</p>
+        </div>
+      </div>
+
+      <p class="footnote">相关说明：数据资产边界见 `docs/interview/data_assets_explained.md`；完整故事线见 `docs/interview/askdata_agent_storyline.md`。</p>
+    </section>
+  </main>
+</body>
+</html>

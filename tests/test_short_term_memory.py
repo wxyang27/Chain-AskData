@@ -48,6 +48,22 @@ def test_question_rewriter_replaces_item_city_channel_time_and_topn():
     ).resolved_question == "最近30天华东大区支付GMV是多少？"
 
 
+def test_question_rewriter_does_not_inherit_area_for_complete_item_question():
+    state = ConversationState(
+        session_id="standalone-item-case",
+        last_resolved_question="本周华北大区核销收入",
+    )
+    result = QuestionRewriter().resolve(
+        "昨天奇迹胶原核销收入",
+        state,
+        session_id=state.session_id,
+    )
+
+    assert result.used_memory is False
+    assert result.reason == "standalone_question"
+    assert result.resolved_question == "昨天奇迹胶原核销收入"
+
+
 def test_question_rewriter_uses_delta_for_p1_semantic_switches():
     rewriter = QuestionRewriter()
 

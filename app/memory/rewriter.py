@@ -109,6 +109,16 @@ class QuestionRewriter:
                 session_id=session_id,
                 reason="no_previous_state",
             )
+        if self._is_complete_standalone_question(original):
+            return MemoryResolution(
+                original_question=original,
+                resolved_question=original,
+                session_id=session_id,
+                previous_state=states[-1],
+                memory_window_size=len(states),
+                selected_turn_id=states[-1].turn_id,
+                reason="standalone_question",
+            )
         if not self.is_follow_up(original, delta):
             return MemoryResolution(
                 original_question=original,
@@ -164,6 +174,29 @@ class QuestionRewriter:
         ):
             return True
         return False
+
+    def _is_complete_standalone_question(self, question: str) -> bool:
+        q = question.strip()
+        clean = self._strip_followup_suffix(self._clean_follow_up(q))
+        if not clean:
+            return False
+        if any(q.startswith(prefix) for prefix in FOLLOW_UP_PREFIXES):
+            return False
+        if any(term in q for term in ("换成", "改成", "改看", "回到", "回看", "刚才", "那个")):
+            return False
+
+        has_time = bool(self._find_time_phrase(clean) or re.search(r"最近\d+天|近\d+天", clean))
+        has_metric = self._has_metric_phrase(clean)
+        has_explicit_scope = bool(
+            self._find_item(clean)
+            or self._find_city(clean)
+            or self._find_area(clean)
+            or self._find_store(clean)
+            or self._find_channel(clean)
+            or "整体" in clean
+        )
+        has_breakdown = bool(self._requested_group_dimension_text(clean) or self._extract_top_n(clean))
+        return has_time and has_metric and (has_explicit_scope or has_breakdown)
 
     def _rewrite_from_base(self, base: str, follow_up: str) -> str:
         result = base
@@ -380,6 +413,22 @@ class QuestionRewriter:
                 if phrase in EXECUTION_INCOME_ALIASES:
                     return "核销收入"
                 return phrase
+        return ""
+
+    def _has_metric_phrase(self, question: str) -> bool:
+        return bool(
+            self._find_metric_switch(question)
+            or any(alias in question for alias in PAYMENT_METRIC_ALIASES)
+            or any(alias in question for alias in EXECUTION_INCOME_ALIASES)
+            or any(phrase in question for phrase in METRIC_PHRASE_CANDIDATES)
+            or any(term in question for term in ("GMV", "人次", "人数", "订单", "客单价", "待核销"))
+        )
+
+    def _requested_group_dimension_text(self, question: str) -> str:
+        for aliases in DIMENSION_ALIASES.values():
+            for alias in aliases:
+                if alias in question:
+                    return alias
         return ""
 
     def _filter_phrases_from_base(self, base: str, removed_fields: set[str]) -> list[str]:

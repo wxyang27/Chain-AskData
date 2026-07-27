@@ -12,8 +12,10 @@ from typing import Any
 from app.core.config import settings
 from app.execution.factory import create_sql_executor
 from app.execution.objects import SqlExecutionRequest, SqlExecutionResult
-from app.feedback.repair_policy import RepairPolicy
-from app.feedback.result_validator import ResultValidationResult, ResultValidator
+from app.reflection.eval_backfill import EvalBackfillWriter
+from app.reflection.repair_policy import RepairPolicy, RepairStrategy
+from app.reflection.result_validator import ResultValidationResult, ResultValidator
+from app.reflection.semantic_rebuilder import SemanticSqlRebuilder
 from app.memory.objects import ConversationState, MemoryResolution
 from app.memory.rewriter import QuestionRewriter
 from app.memory.store import InMemoryConversationStore, get_default_memory_store
@@ -81,6 +83,8 @@ class AskDataPipeline:
         self.sql_repairer = StaticSqlRepairer()
         self.result_validator = ResultValidator()
         self.repair_policy = RepairPolicy()
+        self.eval_backfill_writer = EvalBackfillWriter()
+        self.semantic_rebuilder = SemanticSqlRebuilder(self.generator)
         self.memory_store = memory_store or get_default_memory_store()
         self.question_rewriter = question_rewriter or QuestionRewriter()
 
@@ -146,14 +150,13 @@ class AskDataPipeline:
         llm_sql, llm_sql_validation, llm_sql_detail = self._stage_llm_sql(
             query_plan, schema_graph, trace,
         )
-        final_sql, sql_source = self._stage_sql_selection(
-            template_sql, llm_sql, llm_sql_validation, trace,
+        final_sql, sql_source, llm_not_adopted_reason = self._stage_sql_selection(
+            template_sql, llm_sql, llm_sql_validation, llm_sql_detail, trace,
         )
         query_plan.llm_adopted = sql_source == "llm"
         query_plan.llm_validation_passed = llm_sql_validation.passed
         query_plan.llm_validation_errors = list(llm_sql_validation.errors)
-        if llm_sql and sql_source != "llm":
-            query_plan.llm_fallback_reason = "llm_sql_validation_failed"
+        query_plan.llm_fallback_reason = "" if sql_source == "llm" else llm_not_adopted_reason
         self._stage_sql_generation(final_sql, sql_source, template_sql, llm_sql, trace)
         safety_result = self._stage_sql_safety_gate(final_sql, schema_graph, trace)
 
@@ -543,22 +546,57 @@ class AskDataPipeline:
         template_sql: str,
         llm_sql: str,
         llm_sql_validation: LlmSqlValidation,
+        llm_sql_detail: LlmSqlResultModel,
         trace: PipelineTrace,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, str]:
         t0 = _now_ms()
         adopt_llm = bool(llm_sql and llm_sql_validation.passed)
         sql_source = "llm" if adopt_llm else "template"
         final_sql = llm_sql if adopt_llm else template_sql
+        not_adopted_reason = (
+            ""
+            if adopt_llm
+            else self._llm_sql_not_adopted_reason(
+                llm_sql=llm_sql,
+                llm_sql_validation=llm_sql_validation,
+                llm_sql_detail=llm_sql_detail,
+            )
+        )
+
+        outputs: dict[str, Any] = {"sql_source": sql_source, "length": len(final_sql)}
+        if not_adopted_reason:
+            outputs["not_adopted_reason"] = not_adopted_reason
 
         stage = PipelineStageLog(
             name="sql_selection",
             inputs={"adopt_llm": adopt_llm},
-            outputs={"sql_source": sql_source, "length": len(final_sql)},
-            summary=f"source={sql_source}",
+            outputs=outputs,
+            summary=(
+                f"source={sql_source}"
+                if not not_adopted_reason
+                else f"source={sql_source} reason={not_adopted_reason}"
+            ),
         )
         stage.latency_ms = _now_ms() - t0
         trace.add_stage(stage)
-        return final_sql, sql_source
+        return final_sql, sql_source, not_adopted_reason
+
+    def _llm_sql_not_adopted_reason(
+        self,
+        *,
+        llm_sql: str,
+        llm_sql_validation: LlmSqlValidation,
+        llm_sql_detail: LlmSqlResultModel,
+    ) -> str:
+        if llm_sql and llm_sql_validation.passed:
+            return ""
+        if llm_sql_validation.errors:
+            return "llm_sql_validation_failed:" + ";".join(llm_sql_validation.errors[:3])
+        if llm_sql_detail.error:
+            return llm_sql_detail.error
+        if llm_sql:
+            return "llm_sql_validation_failed"
+        return "llm_sql_not_generated"
 
     def _stage_sql_generation(
         self,
@@ -738,6 +776,97 @@ class AskDataPipeline:
             return final_sql, sql_source, execution_result, result_validation, payload
 
         payload["attempted"] = True
+        strategy = advice.repair_strategy
+        payload["repair_strategy"] = strategy
+        payload["repair_steps"] = list(advice.repair_steps)
+        payload["eval_backfill"] = self._record_eval_backfill(
+            original_question=trace.original_question or trace.question,
+            resolved_question=trace.resolved_question or trace.question,
+            query_plan=query_plan,
+            advice=advice,
+            sql=final_sql,
+            sql_source=sql_source,
+        )
+
+        if strategy == RepairStrategy.KEEP_CURRENT_WITH_REFLECTION.value:
+            payload["final_sql_source"] = sql_source
+            stage.outputs = payload
+            stage.status = "warning"
+            stage.errors = result_validation.errors + safety_errors
+            stage.summary = "kept current SQL with reflection findings"
+            stage.latency_ms = _now_ms() - t0
+            trace.add_stage(stage)
+            return final_sql, sql_source, execution_result, result_validation, payload
+
+        if strategy == RepairStrategy.TEMPLATE_FALLBACK.value:
+            fallback = self._try_template_fallback(
+                template_sql=template_sql,
+                current_sql=final_sql,
+                current_sql_source=sql_source,
+                query_plan=query_plan,
+                payload=payload,
+            )
+            if fallback is not None:
+                (
+                    fallback_sql,
+                    fallback_source,
+                    fallback_execution,
+                    fallback_validation,
+                ) = fallback
+                stage.outputs = payload
+                stage.status = "warning"
+                stage.summary = "fallback to template SQL by reflection strategy"
+                stage.latency_ms = _now_ms() - t0
+                trace.add_stage(stage)
+                return (
+                    fallback_sql,
+                    fallback_source,
+                    fallback_execution,
+                    fallback_validation,
+                    payload,
+            )
+
+            payload["fallback_unavailable"] = True
+
+        if strategy == RepairStrategy.SEMANTIC_REBUILD_THEN_TEMPLATE_FALLBACK.value:
+            rebuild = self.semantic_rebuilder.rebuild(
+                query_plan=query_plan,
+                current_sql=final_sql,
+            )
+            payload["semantic_rebuild"] = rebuild.to_dict()
+            if rebuild.rebuilt:
+                rebuilt_safety = self.sql_safety_gate.validate(rebuild.sql, schema_graph)
+                payload["rebuilt_safety"] = {
+                    "passed": rebuilt_safety.passed,
+                    "errors": rebuilt_safety.errors,
+                }
+                if rebuilt_safety.passed:
+                    rebuilt_execution = self._execute_sql(
+                        rebuild.sql,
+                        database=self._query_plan_database(query_plan),
+                    )
+                    rebuilt_validation = self.result_validator.validate(
+                        sql=rebuild.sql,
+                        query_plan=query_plan,
+                        execution_result=rebuilt_execution,
+                    )
+                    payload["rebuilt_result_validation"] = rebuilt_validation.to_dict()
+                    if rebuilt_validation.passed:
+                        payload["repair_adopted"] = True
+                        rebuilt_source = f"{sql_source}_semantic_rebuilt"
+                        payload["final_sql_source"] = rebuilt_source
+                        stage.outputs = payload
+                        stage.summary = f"adopted semantic rebuild: {rebuild.template_id}"
+                        stage.latency_ms = _now_ms() - t0
+                        trace.add_stage(stage)
+                        return (
+                            rebuild.sql,
+                            rebuilt_source,
+                            rebuilt_execution,
+                            rebuilt_validation,
+                            payload,
+                        )
+
         repair = self.sql_repairer.repair(
             sql=final_sql,
             semantic_contract=query_plan.semantic_contract,
@@ -776,25 +905,34 @@ class AskDataPipeline:
                     trace.add_stage(stage)
                     return repair.sql, repaired_source, repaired_execution, repaired_validation, payload
 
-        if sql_source != "template" and template_sql:
-            fallback_execution = self._execute_sql(
-                template_sql,
-                database=self._query_plan_database(query_plan),
-            )
-            fallback_validation = self.result_validator.validate(
-                sql=template_sql,
+        if advice.fallback_to_template:
+            fallback = self._try_template_fallback(
+                template_sql=template_sql,
+                current_sql=final_sql,
+                current_sql_source=sql_source,
                 query_plan=query_plan,
-                execution_result=fallback_execution,
+                payload=payload,
             )
-            payload["fallback_used"] = True
-            payload["fallback_result_validation"] = fallback_validation.to_dict()
-            payload["final_sql_source"] = "template_fallback"
-            stage.outputs = payload
-            stage.status = "warning"
-            stage.summary = "fallback to template SQL"
-            stage.latency_ms = _now_ms() - t0
-            trace.add_stage(stage)
-            return template_sql, "template_fallback", fallback_execution, fallback_validation, payload
+            if fallback is not None:
+                (
+                    fallback_sql,
+                    fallback_source,
+                    fallback_execution,
+                    fallback_validation,
+                ) = fallback
+                stage.outputs = payload
+                stage.status = "warning"
+                stage.summary = "fallback to template SQL after repair failed"
+                stage.latency_ms = _now_ms() - t0
+                trace.add_stage(stage)
+                return (
+                    fallback_sql,
+                    fallback_source,
+                    fallback_execution,
+                    fallback_validation,
+                    payload,
+                )
+            payload["fallback_unavailable"] = True
 
         payload["final_sql_source"] = sql_source
         stage.outputs = payload
@@ -804,6 +942,61 @@ class AskDataPipeline:
         stage.latency_ms = _now_ms() - t0
         trace.add_stage(stage)
         return final_sql, sql_source, execution_result, result_validation, payload
+
+    def _record_eval_backfill(
+        self,
+        *,
+        original_question: str,
+        resolved_question: str,
+        query_plan: QueryPlan,
+        advice: Any,
+        sql: str,
+        sql_source: str,
+    ) -> dict[str, Any]:
+        try:
+            return self.eval_backfill_writer.record(
+                original_question=original_question,
+                resolved_question=resolved_question,
+                query_plan=query_plan,
+                advice=advice,
+                sql=sql,
+                sql_source=sql_source,
+            ).to_dict()
+        except Exception as exc:
+            return {
+                "enabled": getattr(self.eval_backfill_writer, "enabled", False),
+                "written": False,
+                "path": str(getattr(self.eval_backfill_writer, "path", "")),
+                "reason": f"write_failed:{exc}",
+            }
+
+    def _try_template_fallback(
+        self,
+        *,
+        template_sql: str,
+        current_sql: str,
+        current_sql_source: str,
+        query_plan: QueryPlan,
+        payload: dict[str, Any],
+    ) -> tuple[str, str, SqlExecutionResult, ResultValidationResult] | None:
+        if not template_sql:
+            return None
+        if current_sql_source == "template" and template_sql.strip() == current_sql.strip():
+            return None
+
+        fallback_execution = self._execute_sql(
+            template_sql,
+            database=self._query_plan_database(query_plan),
+        )
+        fallback_validation = self.result_validator.validate(
+            sql=template_sql,
+            query_plan=query_plan,
+            execution_result=fallback_execution,
+        )
+        payload["fallback_used"] = True
+        payload["fallback_result_validation"] = fallback_validation.to_dict()
+        payload["final_sql_source"] = "template_fallback"
+        return template_sql, "template_fallback", fallback_execution, fallback_validation
 
     def _execute_sql(
         self, sql: str, *, database: str = "soyoung_dw",

@@ -63,13 +63,6 @@ def format_query_response(response: QueryResponse, max_chars: int = 3500) -> str
             fields = [f"{key}={value}" for key, value in list(row.items())[:6]]
             lines.append(f"{idx}. " + "，".join(fields))
 
-    notes = _business_notes(response.caliber_notes)
-    if notes:
-        lines.append("")
-        lines.append("口径说明：")
-        for note in notes[:2]:
-            lines.append(f"- {_clip(note, 180)}")
-
     if settings.feishu_include_sql and response.sql:
         lines.append("")
         lines.append("SQL：")

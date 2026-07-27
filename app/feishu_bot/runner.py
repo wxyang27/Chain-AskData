@@ -29,6 +29,13 @@ from app.feishu_bot.formatter import (
 from app.feishu_bot.intent import classify_bot_intent
 from app.memory.objects import ConversationState
 from app.memory.store import get_default_memory_store
+from app.reflection.user_feedback import (
+    ReflectionFeedbackRecorder,
+    build_feedback_event,
+    extract_card_action_message_id,
+    extract_card_action_user_id,
+    extract_card_action_value,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +45,14 @@ HELP_TEXT = (
     "最近30天北京奇迹胶原核销收入TOP5门店"
 )
 MEMORY_CLEARED_TEXT = "已清空当前飞书会话的短期记忆。你可以重新开始一组追问。"
+FEEDBACK_ACK_TEXT = "已收到反馈，会进入 Reflection 复盘。"
+FEEDBACK_TYPE_BY_TEXT = {
+    "口径不对": "wrong_caliber",
+    "字段不对": "wrong_field",
+    "结果异常": "wrong_result",
+    "SQL报错": "sql_error",
+    "sql报错": "sql_error",
+}
 
 
 class CatDataFeishuBot:
@@ -55,8 +70,10 @@ class CatDataFeishuBot:
         self.composer = AnswerComposer()
         configure_feishu_pipeline(self.composer)
         self.base_logger = FeishuBaseLogger()
+        self.feedback_recorder = ReflectionFeedbackRecorder()
         self._sender_name_cache: dict[str, str] = {}
         self._message_context_by_id: dict[str, str] = {}
+        self._feedback_context_by_message_id: dict[str, dict[str, Any]] = {}
         self._tenant_access_token = ""
         self._tenant_access_token_expires_at = 0.0
         self.channel = FeishuChannel(
@@ -75,6 +92,8 @@ class CatDataFeishuBot:
         self.channel.on("message", self.on_message)
         self.channel.on("reject", self.on_reject)
         self.channel.on("error", self.on_error)
+        self.channel.on("cardAction", self.on_card_action)
+        self.channel.on("card_action", self.on_card_action)
         if settings.feishu_raw_event_log:
             self.channel.on("raw", self.on_raw)
         logger.info(
@@ -116,6 +135,17 @@ class CatDataFeishuBot:
             log_entry.execution_status = "skipped"
             log_entry.elapsed_seconds = time.perf_counter() - started
             log_entry.reply_summary = MEMORY_CLEARED_TEXT
+            await asyncio.to_thread(self.base_logger.write, log_entry)
+            return
+
+        if await self._record_text_feedback_if_applicable(message, question):
+            await self._reply(message, FEEDBACK_ACK_TEXT)
+            log_entry.intent = "reflection_feedback"
+            log_entry.status = "成功"
+            log_entry.execution_mode = "unknown"
+            log_entry.execution_status = "skipped"
+            log_entry.elapsed_seconds = time.perf_counter() - started
+            log_entry.reply_summary = FEEDBACK_ACK_TEXT
             await asyncio.to_thread(self.base_logger.write, log_entry)
             return
 
@@ -174,6 +204,7 @@ class CatDataFeishuBot:
             )
             answer = format_query_response(response, max_chars=settings.feishu_max_reply_chars)
             answer_card = build_query_card(response)
+            feedback_context_for_sent_message = _feedback_context_from_response(response)
             logger.info(
                 "CatData Feishu memory resolved: session_id=%s used=%s selected_turn=%s resolved=%s",
                 session_id,
@@ -193,6 +224,7 @@ class CatDataFeishuBot:
             answer = format_error(question, exc, max_chars=settings.feishu_max_reply_chars)
             answer_card = build_error_card(question, exc)
             resolved_for_sent_message = ""
+            feedback_context_for_sent_message = {}
             log_entry.intent = "error"
             log_entry.status = "失败"
             log_entry.execution_mode = "unknown"
@@ -202,6 +234,8 @@ class CatDataFeishuBot:
         sent_message_id = await self._reply(message, answer, answer_card)
         if sent_message_id and resolved_for_sent_message:
             self._message_context_by_id[sent_message_id] = resolved_for_sent_message
+            if feedback_context_for_sent_message:
+                self._feedback_context_by_message_id[sent_message_id] = feedback_context_for_sent_message
             logger.info(
                 "CatData stored message context: message_id=%s resolved_question=%s",
                 sent_message_id,
@@ -210,6 +244,44 @@ class CatDataFeishuBot:
         log_entry.elapsed_seconds = time.perf_counter() - started
         log_entry.reply_summary = answer
         await asyncio.to_thread(self.base_logger.write, log_entry)
+
+    async def _record_text_feedback_if_applicable(self, message: Any, question: str) -> bool:
+        feedback_type = FEEDBACK_TYPE_BY_TEXT.get(question.strip())
+        if not feedback_type:
+            return False
+
+        parent_id = _extract_parent_message_id(message)
+        if not parent_id:
+            logger.info("CatData ignored text feedback without quoted card: text=%s", question)
+            return False
+
+        context = self._feedback_context_by_message_id.get(parent_id)
+        if not context:
+            logger.info(
+                "CatData ignored text feedback without local feedback context: parent_id=%s text=%s",
+                parent_id,
+                question,
+            )
+            return False
+
+        payload = dict(context)
+        payload["action"] = "reflection_feedback"
+        payload["feedback_type"] = feedback_type
+        feedback_event = build_feedback_event(
+            payload,
+            user_id=str(getattr(message, "sender_id", "") or ""),
+            message_id=str(getattr(message, "message_id", "") or ""),
+            source="feishu_text_reply",
+        )
+        await asyncio.to_thread(self.feedback_recorder.write, feedback_event)
+        logger.info(
+            "CatData recorded text Reflection feedback: event_id=%s type=%s failure_type=%s parent_id=%s",
+            feedback_event.event_id,
+            feedback_event.feedback_type,
+            feedback_event.failure_type,
+            parent_id,
+        )
+        return True
 
     async def _reply(self, message, text: str, card: dict[str, Any] | None = None) -> str:
         if not settings.feishu_reply_enabled:
@@ -406,6 +478,31 @@ class CatDataFeishuBot:
             message.get("message_id"),
         )
 
+    async def on_card_action(self, event) -> None:
+        payload = extract_card_action_value(event)
+        logger.info(
+            "CatData received cardAction: message_id=%s user_id=%s payload_keys=%s",
+            extract_card_action_message_id(event),
+            extract_card_action_user_id(event),
+            sorted(payload.keys()),
+        )
+        if payload.get("action") != "reflection_feedback":
+            return
+
+        feedback_event = build_feedback_event(
+            payload,
+            user_id=extract_card_action_user_id(event),
+            message_id=extract_card_action_message_id(event),
+        )
+        await asyncio.to_thread(self.feedback_recorder.write, feedback_event)
+        logger.info(
+            "CatData recorded Reflection feedback: event_id=%s type=%s failure_type=%s template_id=%s",
+            feedback_event.event_id,
+            feedback_event.feedback_type,
+            feedback_event.failure_type,
+            feedback_event.template_id,
+        )
+
     async def run(self) -> None:
         logger.info("Starting CatData Feishu long-connection bot")
         try:
@@ -446,6 +543,23 @@ def configure_feishu_pipeline(composer: AnswerComposer) -> None:
     pipeline.planner.llm_cot_generator.enabled = settings.feishu_llm_enabled
     pipeline.llm_sql_generator.enabled = settings.feishu_llm_enabled
     pipeline.executor = create_sql_executor(settings.feishu_execution_mode)
+
+
+def _feedback_context_from_response(response) -> dict[str, Any]:
+    question = (
+        response.original_question
+        or response.query_plan.original_question
+        or response.question_summary
+    )
+    resolved_question = response.resolved_question or response.query_plan.original_question or question
+    contract = response.query_plan.semantic_contract
+    return {
+        "question": question,
+        "resolved_question": resolved_question,
+        "template_id": response.query_plan.template_id or contract.template_id,
+        "sql_source": response.sql_source or "",
+        "sql_preview": (response.sql or "")[:1200],
+    }
 
 
 def build_feishu_session_id(message: Any) -> str:

@@ -1,7 +1,7 @@
 ﻿from app.execution.objects import SqlExecutionResult
 from app.execution.base import SqlExecutor
-from app.feedback.repair_policy import RepairPolicy
-from app.feedback.result_validator import ResultValidator
+from app.reflection.repair_policy import RepairPolicy
+from app.reflection.result_validator import ResultValidator
 from app.models.query import DimensionPlan, MetricPlan, QueryPlan
 from app.askdata_pipeline.pipeline import AskDataPipeline
 
@@ -243,3 +243,8 @@ def test_pipeline_records_repair_attempt_when_execution_fails():
     assert result.result_validation.passed is False
     assert result.repair_attempt["attempted"] is True
     assert "execution_failed" in result.repair_attempt["advice"]["categories"]
+    assert (
+        result.repair_attempt["advice"]["repair_strategy"]
+        == "static_repair_then_template_fallback"
+    )
+    assert "static_repair" in result.repair_attempt["repair_steps"]
