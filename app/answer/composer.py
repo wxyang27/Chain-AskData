@@ -50,7 +50,9 @@ class AnswerComposer:
         )
 
         # Non-nl2sql path (explain / reject)
-        if result.intent_route and result.intent_route.intent != "nl2sql":
+        if result.intent_route and (
+            result.intent_route.intent != "nl2sql" or result.intent_route.is_ambiguous
+        ):
             return self._compose_explain_response(
                 question,
                 result.retrieval_context,
@@ -215,10 +217,15 @@ class AnswerComposer:
         memory_resolution: dict | None = None,
     ) -> QueryResponse:
         notes = self._build_explain_notes(question, retrieval_context, route_result)
+        is_non_executable = route_result.intent in {"unknown", "unsupported", "diagnosis"}
         validation = ValidationResult(
-            passed=route_result.intent != "unknown",
-            errors=[] if route_result.intent != "unknown" else ["unsupported_intent"],
-            warnings=[] if route_result.intent != "unknown" else [route_result.reason],
+            passed=not is_non_executable and not route_result.is_ambiguous,
+            errors=(
+                ["ambiguous_intent"]
+                if route_result.is_ambiguous
+                else ([f"unsupported_capability:{route_result.intent}"] if is_non_executable else [])
+            ),
+            warnings=[route_result.reason] if (is_non_executable or route_result.is_ambiguous) else [],
         )
 
         return QueryResponse(
@@ -281,6 +288,12 @@ class AnswerComposer:
         retrieval_context: RetrievalContext,
         route_result: IntentRouteResult,
     ) -> list[str]:
+        if route_result.is_ambiguous:
+            return self._ambiguous_notes(route_result)
+        if route_result.intent == "diagnosis":
+            return self._diagnosis_notes()
+        if route_result.intent == "unsupported":
+            return self._unsupported_notes()
         if route_result.intent == "unknown":
             return self._unknown_notes()
 
@@ -353,6 +366,34 @@ class AnswerComposer:
                 "渠道等口径为主。可尝试的问题如：核销收入查询、门店排行、"
                 "渠道对比、品项渗透率、支付GMV统计等。"
             ),
+        ]
+
+    @staticmethod
+    def _unsupported_notes() -> list[str]:
+        return [
+            "该问题不属于当前连锁经管数据问答的支持范围，因此不会生成或执行 SQL。",
+            "当前支持核销、支付、待核销、门店、品项、渠道等连锁经营数据问题。",
+        ]
+
+    @staticmethod
+    def _diagnosis_notes() -> list[str]:
+        return [
+            "当前版本仅支持取数、指标口径和字段解释，诊断工作流尚未开放，因此不会生成或执行 SQL。",
+            "可先改为明确取数问题，例如：昨天各门店核销收入、近30天渠道支付GMV对比。",
+        ]
+
+    @staticmethod
+    def _ambiguous_notes(route_result: IntentRouteResult) -> list[str]:
+        candidates = "、".join(
+            f"{intent}={score:.2f}"
+            for intent, score in sorted(
+                route_result.candidates.items(), key=lambda item: item[1], reverse=True
+            )[:2]
+        )
+        return [
+            "这个问题同时接近多个处理路径，为避免低置信 SQL，当前不会生成或执行 SQL。",
+            "请明确你是想查询具体数据、了解指标口径，还是查看字段/表映射。",
+            f"路由候选：{candidates}" if candidates else "路由候选证据不足。",
         ]
 
     def _metric_caliber_notes(self, retrieval_context: RetrievalContext) -> list[str]:

@@ -179,6 +179,7 @@ REQUIRED_FIELDS_BY_TEMPLATE: dict[str, list[tuple[str, str]]] = {
         ("dm_opt_qy_user_execution_record_all_d", "is_valid"),
         ("dm_opt_qy_user_execution_record_all_d", "executed_date"),
         ("dm_opt_qy_user_execution_record_all_d", "exe_income"),
+        ("dm_opt_qy_user_execution_record_all_d", "main_order_id"),
         ("dm_opt_qy_user_execution_record_all_d", "customer_id"),
         ("dm_opt_qy_user_execution_record_all_d", "verify_date_id"),
         ("dm_opt_qy_user_execution_record_all_d", "is_up"),
@@ -264,6 +265,14 @@ REQUIRED_FIELDS_BY_TEMPLATE: dict[str, list[tuple[str, str]]] = {
         ("dm_opt_qy_user_execution_record_all_d", "executed_date"),
         ("dm_opt_qy_user_execution_record_all_d", "exe_income"),
         ("dm_opt_qy_user_execution_record_all_d", "main_order_id"),
+    ],
+    "item_gross_margin_summary": [
+        ("dws_opt_qy_gross_margin_stats_all_d", "dp"),
+        ("dws_opt_qy_gross_margin_stats_all_d", "standard_name"),
+        ("dws_opt_qy_gross_margin_stats_all_d", "gross_margin_amt"),
+        ("dws_opt_qy_gross_margin_stats_all_d", "ware_manual_cost"),
+        ("dws_opt_qy_gross_margin_stats_all_d", "manual_fee"),
+        ("dws_opt_qy_gross_margin_stats_all_d", "ware_cost"),
     ],
 }
 
@@ -401,6 +410,119 @@ _SYNTHETIC_FIELDS: dict[str, dict[str, Any]] = {
     },
 }
 
+for (
+    _table_name,
+    _field_name,
+    _business_name,
+    _field_type,
+    _is_metric_field,
+    _is_dimension_field,
+    _is_join_key,
+) in (
+    (
+        "dm_opt_qy_user_execution_record_all_d",
+        "main_order_id",
+        "订单ID",
+        "string",
+        False,
+        False,
+        True,
+    ),
+    (
+        "dm_opt_qy_user_execution_record_all_d",
+        "is_up",
+        "是否升单",
+        "int",
+        False,
+        False,
+        False,
+    ),
+    (
+        "dm_opt_qy_order_info_all_d",
+        "main_order_id",
+        "订单ID",
+        "string",
+        False,
+        False,
+        True,
+    ),
+    (
+        "dws_opt_qy_gross_margin_stats_all_d",
+        "dp",
+        "分区日期",
+        "date",
+        False,
+        False,
+        False,
+    ),
+    (
+        "dws_opt_qy_gross_margin_stats_all_d",
+        "standard_name",
+        "标准品项",
+        "string",
+        False,
+        True,
+        False,
+    ),
+    (
+        "dws_opt_qy_gross_margin_stats_all_d",
+        "gross_margin_amt",
+        "品项毛利额",
+        "decimal",
+        True,
+        False,
+        False,
+    ),
+    (
+        "dws_opt_qy_gross_margin_stats_all_d",
+        "ware_manual_cost",
+        "品项总成本",
+        "decimal",
+        True,
+        False,
+        False,
+    ),
+    (
+        "dws_opt_qy_gross_margin_stats_all_d",
+        "manual_fee",
+        "医护手工费",
+        "decimal",
+        True,
+        False,
+        False,
+    ),
+    (
+        "dws_opt_qy_gross_margin_stats_all_d",
+        "ware_cost",
+        "高值耗材成本",
+        "decimal",
+        True,
+        False,
+        False,
+    ),
+):
+    _field_id = f"{_table_name}.{_field_name}"
+    _SYNTHETIC_FIELDS.setdefault(
+        _field_id,
+        {
+            "field_id": _field_id,
+            "database_name": "soyoung_dw",
+            "table_name": _table_name,
+            "field_name": _field_name,
+            "field_type": _field_type,
+            "field_description": _business_name,
+            "business_name": _business_name,
+            "caliber": "语义契约补充字段，用于模板 SQL 与 Contract-aware Gate 校验。",
+            "sample_values": [],
+            "value_range": [],
+            "filters": [],
+            "risk_notes": [],
+            "is_join_key": _is_join_key,
+            "is_metric_field": _is_metric_field,
+            "is_dimension_field": _is_dimension_field,
+        },
+    )
+
 _SYNTHETIC_TABLES: dict[str, dict[str, Any]] = {
     "dim_channel_month_income_target": {
         "database_name": "soyoung_dw",
@@ -410,6 +532,15 @@ _SYNTHETIC_TABLES: dict[str, dict[str, Any]] = {
         "theme": "连锁目标",
         "grain": "月份 x 目标层级 x 目标类型",
         "business_description": "连锁月度收入目标维护表，用于目标完成率、时间进度达成率等指标。",
+    },
+    "dws_opt_qy_gross_margin_stats_all_d": {
+        "database_name": "soyoung_dw",
+        "table_name": "dws_opt_qy_gross_margin_stats_all_d",
+        "full_name": "soyoung_dw.dws_opt_qy_gross_margin_stats_all_d",
+        "layer": "DWS",
+        "theme": "连锁品项毛利成本",
+        "grain": "分区 x 标准品项",
+        "business_description": "品项毛利成本统计表，用于品项毛利额、品项总成本、医护手工费和高值耗材成本等指标。",
     },
 }
 

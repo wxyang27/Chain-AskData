@@ -74,6 +74,41 @@ class RetrievalContext:
                 return template_id
         return None
 
+    def ensure_semantic_metric_evidence(self, metrics: list[Any]) -> int:
+        """Expose deterministic semantic metrics alongside raw RAG hits.
+
+        The raw retrieval list remains unchanged.  This only fills a missing
+        business-canonical view when the semantic contract has already
+        resolved a metric from the user's wording.
+        """
+        existing = {
+            str(hit.metadata.get("canonical") or "")
+            for hit in self.metrics
+        }
+        added = 0
+        for metric in metrics:
+            canonical = str(getattr(metric, "canonical", "") or "")
+            if not canonical or canonical in existing:
+                continue
+            display_name = str(getattr(metric, "display_name", "") or canonical)
+            formula = str(getattr(metric, "formula", "") or "")
+            self.metrics.append(
+                RetrievalHit(
+                    document=f"语义指标：{display_name}\n指标编码：{canonical}\n计算公式：{formula}",
+                    metadata={
+                        "asset_type": "metric",
+                        "canonical": canonical,
+                        "display_name": display_name,
+                        "provenance": "semantic_contract",
+                    },
+                    distance=0.0,
+                    rerank_score=0.0,
+                )
+            )
+            existing.add(canonical)
+            added += 1
+        return added
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "query": self.query,

@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.models.query import SemanticContract
 from app.schema_graph.graph import SchemaGraph
 
 _NAMED_CITY_TERMS = (
@@ -76,6 +77,7 @@ class SqlSafetyGate:
         self,
         sql: str,
         schema_graph: SchemaGraph,
+        semantic_contract: SemanticContract | None = None,
     ) -> SqlSafetyResult:
         errors: list[str] = []
         warnings: list[str] = []
@@ -111,6 +113,8 @@ class SqlSafetyGate:
 
         # Date functions must be syntactically valid and match query semantics.
         self._validate_date_semantics(sql, schema_graph, errors)
+        if semantic_contract is not None:
+            self._validate_contract_semantics(sql, semantic_contract, errors)
 
         # 3. Tables must exist in SchemaGraph
         allowed_tables = {
@@ -147,6 +151,17 @@ class SqlSafetyGate:
                     table_alias=aliases.get(table, ""),
                     allow_bare_dp=len(snapshot_tables) == 1,
                 )
+                if dp_status == "missing" and len(snapshot_tables) > 1:
+                    for table_scope in self._table_scopes(sql, table):
+                        scoped_status = self._validate_snapshot_dp_filter(
+                            sql=table_scope,
+                            table=table,
+                            table_alias="",
+                            allow_bare_dp=True,
+                        )
+                        if scoped_status != "missing":
+                            dp_status = scoped_status
+                            break
                 if dp_status == "missing":
                     errors.append(f"missing_dp_filter:{table}")
                 elif dp_status == "range":
@@ -291,6 +306,23 @@ class SqlSafetyGate:
 
         return aliases
 
+    def _table_scopes(self, sql: str, table: str) -> list[str]:
+        """Return local FROM scopes so bare dp in independent CTEs is unambiguous."""
+        scopes: list[str] = []
+        pattern = re.compile(
+            rf"\bFROM\s+\w+\.{re.escape(table)}\b",
+            re.IGNORECASE,
+        )
+        for match in pattern.finditer(sql):
+            tail = sql[match.start():]
+            boundary = re.search(
+                r"\n\s*\)\s*(?:,|SELECT\b)|\n\s*(?:GROUP\s+BY|ORDER\s+BY|LIMIT)\b|;",
+                tail,
+                re.IGNORECASE,
+            )
+            scopes.append(tail[:boundary.start()] if boundary else tail)
+        return scopes
+
     def _validate_snapshot_dp_filter(
         self,
         *,
@@ -402,8 +434,174 @@ class SqlSafetyGate:
             if (
                 self._has_aggregate(sql)
                 and not re.search(rf"GROUP\s+BY[\s\S]+(?:\w+\.)?{field_upper}\b", sql_upper)
+                and not (
+                    field_name == "is_new"
+                    and self._has_conditional_dimension_output(sql, field_name)
+                )
             ):
                 errors.append(f"missing_group_by_dimension:{dimension_name}:{field_name}")
+
+    def _validate_contract_semantics(
+        self,
+        sql: str,
+        contract: SemanticContract,
+        errors: list[str],
+    ) -> None:
+        compact_sql = re.sub(r"\s+", "", sql).upper()
+        self._validate_contract_time(compact_sql, contract, errors)
+        self._validate_contract_predicates(sql, contract, errors)
+        self._validate_contract_dimensions(sql, contract, errors)
+        self._validate_contract_output(sql, contract, errors)
+
+    def _validate_contract_time(
+        self,
+        compact_sql: str,
+        contract: SemanticContract,
+        errors: list[str],
+    ) -> None:
+        for requirement in contract.time_constraints:
+            if requirement.semantic_type != "business_date":
+                continue
+            field = re.escape(requirement.field.upper())
+            date_field = rf"(?:\w+\.)?{field}"
+            end_expr = self._compact_sql(requirement.end_expr)
+            if requirement.operator == "=":
+                if not re.search(rf"{date_field}={re.escape(end_expr)}", compact_sql):
+                    errors.append(
+                        f"contract_time_mismatch:{requirement.field}:expected_exact_date"
+                    )
+                continue
+            start_expr = self._compact_sql(requirement.start_expr)
+            has_between = bool(
+                re.search(
+                    rf"{date_field}BETWEEN{re.escape(start_expr)}AND{re.escape(end_expr)}",
+                    compact_sql,
+                )
+            )
+            has_range = bool(
+                re.search(rf"{date_field}>={re.escape(start_expr)}", compact_sql)
+                and re.search(rf"{date_field}<={re.escape(end_expr)}", compact_sql)
+            )
+            if not has_between and not has_range:
+                errors.append(
+                    f"contract_time_mismatch:{requirement.field}:{contract.time_range}"
+                )
+
+    def _validate_contract_predicates(
+        self,
+        sql: str,
+        contract: SemanticContract,
+        errors: list[str],
+    ) -> None:
+        for predicate in contract.predicates:
+            if not self._has_structured_predicate(sql, predicate):
+                errors.append(
+                    f"contract_missing_predicate:{predicate.source}:"
+                    f"{predicate.field}:{predicate.operator}"
+                )
+
+    def _validate_contract_dimensions(
+        self,
+        sql: str,
+        contract: SemanticContract,
+        errors: list[str],
+    ) -> None:
+        for requirement in contract.dimension_requirements:
+            if requirement.role != "breakdown":
+                continue
+            field = requirement.field
+            if not re.search(rf"\b(?:\w+\.)?{re.escape(field)}\b", sql, re.IGNORECASE):
+                errors.append(f"contract_missing_dimension:{field}")
+                continue
+            if not self._has_aggregate(sql):
+                continue
+            grouped = bool(
+                re.search(
+                    rf"GROUP\s+BY[\s\S]+(?:\w+\.)?{re.escape(field)}\b",
+                    sql,
+                    re.IGNORECASE,
+                )
+            )
+            conditional = (
+                "pivot_columns" in requirement.allowed_output_shapes
+                and self._has_conditional_dimension_output(sql, field)
+            )
+            if not grouped and not conditional:
+                errors.append(f"contract_dimension_not_grouped_or_pivoted:{field}")
+
+    def _validate_contract_output(
+        self,
+        sql: str,
+        contract: SemanticContract,
+        errors: list[str],
+    ) -> None:
+        output = contract.output
+        if output.shape == "ranking":
+            if "ORDER BY" not in sql.upper():
+                errors.append("contract_ranking_missing_order_by")
+            if output.order_direction and not re.search(
+                rf"\bORDER\s+BY[\s\S]+?\b{re.escape(output.order_direction)}\b",
+                sql,
+                re.IGNORECASE,
+            ):
+                errors.append(
+                    f"contract_ranking_direction_mismatch:{output.order_direction}"
+                )
+            limit_match = re.search(r"\bLIMIT\s+(\d+)", sql, re.IGNORECASE)
+            if output.top_n is not None and (
+                not limit_match or int(limit_match.group(1)) != output.top_n
+            ):
+                errors.append(f"contract_ranking_limit_mismatch:{output.top_n}")
+        if output.shape == "trend" and not re.search(
+            r"GROUP\s+BY[\s\S]+(?:executed_date|pay_date|\bdp\b)",
+            sql,
+            re.IGNORECASE,
+        ):
+            errors.append("contract_trend_missing_date_group")
+
+    def _has_structured_predicate(self, sql: str, predicate: Any) -> bool:
+        field = rf"\b(?:\w+\.)?{re.escape(predicate.field)}\b"
+        operator = predicate.operator.upper()
+        values = list(predicate.values or [])
+        if operator == "IN":
+            match = re.search(
+                rf"{field}\s+IN\s*\(([^)]*)\)",
+                sql,
+                re.IGNORECASE,
+            )
+            if not match:
+                return False
+            actual_values = re.findall(r"['\"]([^'\"]+)['\"]", match.group(1))
+            return set(actual_values) == set(values)
+        if operator in {"LIKE", "REGEXP"}:
+            return bool(
+                re.search(rf"{field}\s+{operator}\s+", sql, re.IGNORECASE)
+                and all(value.strip("%") in sql for value in values)
+            )
+        if not values:
+            return False
+        value = re.escape(values[0])
+        return bool(
+            re.search(
+                rf"{field}\s*{re.escape(operator)}\s*['\"]?{value}['\"]?",
+                sql,
+                re.IGNORECASE,
+            )
+        )
+
+    def _has_conditional_dimension_output(self, sql: str, field: str) -> bool:
+        return bool(
+            re.search(
+                rf"\b(?:SUM|COUNT|AVG|MIN|MAX)\s*\(\s*(?:DISTINCT\s+)?CASE\s+WHEN"
+                rf"[\s\S]*?\b(?:\w+\.)?{re.escape(field)}\b",
+                sql,
+                re.IGNORECASE,
+            )
+        )
+
+    @staticmethod
+    def _compact_sql(value: str) -> str:
+        return re.sub(r"\s+", "", value).upper()
 
     def _named_city_roots(self, query: str) -> set[str]:
         roots: set[str] = set()
@@ -577,7 +775,10 @@ class SqlSafetyGate:
     def _query_has_payment_metric(self, query: str) -> bool:
         return any(
             term in query
-            for term in ("支付GMV", "支付人数", "支付客单价", "付了多少", "多少人付", "人均", "按支付日")
+            for term in (
+                "支付GMV", "支付人数", "支付人次", "支付订单数", "支付客单价",
+                "付了多少", "多少人付", "人均", "按支付日",
+            )
         )
 
     def _query_requests_time_progress_achievement(self, query: str) -> bool:
@@ -644,7 +845,12 @@ class SqlSafetyGate:
         if "本周" not in schema_graph.query:
             return
 
-        date_field = r"(?:\w+\.)?EXECUTED_DATE"
+        business_field = (
+            "PAY_DATE"
+            if "PAY_DATE" in compact_sql and "EXECUTED_DATE" not in compact_sql
+            else "EXECUTED_DATE"
+        )
+        date_field = rf"(?:\w+\.)?{business_field}"
         week_start = (
             r"DATE_SUB\(CURRENT_DATE\(\),"
             r"WEEKDAY\(CAST\(CURRENT_DATE\(\)ASDATETIME\)\)\)"

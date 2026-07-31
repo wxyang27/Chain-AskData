@@ -30,6 +30,7 @@ from app.models.query import (
     LlmSqlResult as LlmSqlResultModel,
     LlmSqlValidation,
     QueryPlan,
+    SemanticContract,
 )
 from app.askdata_pipeline.objects import PipelineRunResult, PipelineStageLog, PipelineTrace
 from app.cot_planning.planner import QueryPlanner
@@ -64,7 +65,15 @@ class AskDataPipeline:
         self.schema_retriever = AskDataStyleSchemaRetriever(
             schema_indexes=self.knowledge_search.schema_indexes,
         )
-        self.intent_router = IntentRouter()
+        self.intent_router = IntentRouter(
+            enabled=settings.llm_enabled,
+            model=settings.llm_router_model,
+            timeout_seconds=settings.llm_timeout_seconds,
+            client=LocalLLMClient(
+                base_url=settings.llm_base_url,
+                api_key=settings.llm_api_key,
+            ),
+        )
         self.planner = QueryPlanner()
         self.generator = SqlGenerator()
         self.validator = SqlValidator()
@@ -130,7 +139,7 @@ class AskDataPipeline:
             working_question, retrieval_context, semantic_contract, trace,
         )
 
-        if route_result.intent != "nl2sql":
+        if route_result.intent != "nl2sql" or route_result.is_ambiguous:
             trace.final_intent = route_result.intent
             return PipelineRunResult(
                 question=question,
@@ -158,42 +167,77 @@ class AskDataPipeline:
         query_plan.llm_validation_errors = list(llm_sql_validation.errors)
         query_plan.llm_fallback_reason = "" if sql_source == "llm" else llm_not_adopted_reason
         self._stage_sql_generation(final_sql, sql_source, template_sql, llm_sql, trace)
-        safety_result = self._stage_sql_safety_gate(final_sql, schema_graph, trace)
-
-        # Stage 9: Execute SQL (disabled by default, mock/sqlite for demos)
-        execution_database = self._query_plan_database(query_plan)
-        execution_result = self._stage_sql_execution(
-            final_sql, trace, database=execution_database,
-        )
-        result_validation = self._stage_result_validation(
-            final_sql, query_plan, execution_result, trace,
+        safety_result = self._stage_sql_safety_gate(
+            final_sql,
+            schema_graph,
+            query_plan.semantic_contract,
+            trace,
         )
         (
             final_sql,
             sql_source,
-            execution_result,
-            result_validation,
-            repair_attempt,
-        ) = self._stage_repair_attempt(
+            safety_result,
+            gate_repair_attempt,
+        ) = self._stage_gate_repair(
             final_sql=final_sql,
             sql_source=sql_source,
             template_sql=template_sql,
             query_plan=query_plan,
             schema_graph=schema_graph,
             safety_result=safety_result,
-            execution_result=execution_result,
-            result_validation=result_validation,
             trace=trace,
         )
-        validation = self.validator.validate(final_sql)
-        self._save_memory_state(
-            session_id=session_id,
-            original_question=question,
-            resolved_question=working_question,
-            query_plan=query_plan,
-            final_sql=final_sql,
-            use_memory=use_memory,
+
+        # Stage 9: The final Gate result is a hard execution boundary.
+        execution_database = self._query_plan_database(query_plan)
+        execution_result = self._stage_sql_execution(
+            final_sql,
+            safety_result,
+            trace,
+            database=execution_database,
         )
+        result_validation = self._stage_result_validation(
+            final_sql, query_plan, execution_result, trace,
+        )
+        if safety_result.passed:
+            (
+                final_sql,
+                sql_source,
+                execution_result,
+                result_validation,
+                repair_attempt,
+            ) = self._stage_repair_attempt(
+                final_sql=final_sql,
+                sql_source=sql_source,
+                template_sql=template_sql,
+                query_plan=query_plan,
+                schema_graph=schema_graph,
+                safety_result=safety_result,
+                execution_result=execution_result,
+                result_validation=result_validation,
+                trace=trace,
+            )
+        else:
+            repair_attempt = gate_repair_attempt
+        query_plan.llm_adopted = sql_source.startswith("llm")
+        validation = self.validator.validate(final_sql)
+        if not safety_result.passed:
+            validation.passed = False
+            validation.errors = list(dict.fromkeys(
+                validation.errors + [
+                    "execution_blocked_by_safety_gate",
+                    *safety_result.errors,
+                ]
+            ))
+        if safety_result.passed:
+            self._save_memory_state(
+                session_id=session_id,
+                original_question=question,
+                resolved_question=working_question,
+                query_plan=query_plan,
+                final_sql=final_sql,
+                use_memory=use_memory,
+            )
 
         trace.final_sql_source = sql_source
         trace.final_intent = route_result.intent
@@ -338,6 +382,9 @@ class AskDataPipeline:
             delta=memory_resolution.delta if memory_resolution else None,
             previous_state=previous_state,
         )
+        semantic_evidence_added = retrieval_context.ensure_semantic_metric_evidence(
+            self.planner.metric_registry.get_many(contract.metrics)
+        )
         stage.outputs = {
             "intent": contract.intent,
             "metrics": contract.metrics,
@@ -345,6 +392,7 @@ class AskDataPipeline:
             "filters": contract.filters,
             "time_range": contract.time_range,
             "template_id": contract.template_id or "",
+            "semantic_metric_evidence_added": semantic_evidence_added,
         }
         stage.summary = f"intent={contract.intent} metrics={contract.metrics}"
         stage.latency_ms = _now_ms() - t0
@@ -397,16 +445,58 @@ class AskDataPipeline:
             inputs={"question": question},
         )
         route = self.intent_router.route(question, retrieval_context)
-        # Semantic contract may override
-        if semantic_contract.intent != route.intent and semantic_contract.intent != "nl2sql":
+        # Semantic contract may override a normal query route, but never weakens
+        # an explicit diagnosis/unsupported boundary from the capability router.
+        if (
+            route.intent not in {"diagnosis", "unsupported"}
+            and semantic_contract.intent != route.intent
+            and semantic_contract.intent != "nl2sql"
+        ):
             route = IntentRouteResult(
                 intent=semantic_contract.intent,
                 confidence=0.95,
                 reason=semantic_contract.reject_reason or "semantic override",
                 evidence=semantic_contract.required_fields + semantic_contract.metrics,
+                candidates=route.candidates,
+                score_breakdown=route.score_breakdown,
+                workflow="semantic_boundary",
+                llm_used=route.llm_used,
+                llm_error=route.llm_error,
             )
-        stage.outputs = {"intent": route.intent, "confidence": route.confidence}
-        stage.summary = f"intent={route.intent}"
+        elif (
+            route.intent == "nl2sql"
+            and route.is_ambiguous
+            and semantic_contract.intent == "nl2sql"
+            and semantic_contract.template_id
+        ):
+            route = IntentRouteResult(
+                intent="nl2sql",
+                confidence=max(route.confidence, 0.75),
+                reason="结构化语义契约已明确匹配模板，解除低置信路由拦截",
+                evidence=semantic_contract.required_fields + semantic_contract.metrics,
+                candidates=route.candidates,
+                score_breakdown=route.score_breakdown,
+                is_ambiguous=False,
+                query_shape=route.query_shape or semantic_contract.output.shape,
+                workflow=route.workflow,
+                llm_used=route.llm_used,
+                llm_error=route.llm_error,
+            )
+        stage.outputs = {
+            "intent": route.intent,
+            "confidence": route.confidence,
+            "candidates": route.candidates,
+            "score_breakdown": route.score_breakdown,
+            "is_ambiguous": route.is_ambiguous,
+            "query_shape": route.query_shape,
+            "workflow": route.workflow,
+            "llm_used": route.llm_used,
+            "llm_error": route.llm_error,
+        }
+        stage.summary = (
+            f"intent={route.intent} workflow={route.workflow} "
+            f"ambiguous={route.is_ambiguous}"
+        )
         stage.latency_ms = _now_ms() - t0
         trace.add_stage(stage)
         return route
@@ -463,7 +553,9 @@ class AskDataPipeline:
             errors=[],
         )
         if repair.repaired:
-            safety = self.sql_safety_gate.validate(repair.sql, schema_graph)
+            safety = self._validate_sql(
+                repair.sql, schema_graph, query_plan.semantic_contract,
+            )
             if safety.passed:
                 sql = repair.sql
                 stage.outputs["repair"] = True
@@ -496,7 +588,9 @@ class AskDataPipeline:
         )
         validation = LlmSqlValidation()
         if result.generated:
-            safety = self.sql_safety_gate.validate(result.sql, schema_graph)
+            safety = self._validate_sql(
+                result.sql, schema_graph, query_plan.semantic_contract,
+            )
             if not safety.passed:
                 repair = self.sql_repairer.repair(
                     sql=result.sql,
@@ -505,8 +599,8 @@ class AskDataPipeline:
                     errors=safety.errors,
                 )
                 if repair.repaired:
-                    repaired_safety = self.sql_safety_gate.validate(
-                        repair.sql, schema_graph,
+                    repaired_safety = self._validate_sql(
+                        repair.sql, schema_graph, query_plan.semantic_contract,
                     )
                     if repaired_safety.passed:
                         result.sql = repair.sql
@@ -628,11 +722,12 @@ class AskDataPipeline:
         self,
         sql: str,
         schema_graph: SchemaGraph,
+        semantic_contract: SemanticContract,
         trace: PipelineTrace,
     ) -> SqlSafetyResult:
         t0 = _now_ms()
         stage = PipelineStageLog(name="sql_safety_gate")
-        result = self.sql_safety_gate.validate(sql, schema_graph)
+        result = self._validate_sql(sql, schema_graph, semantic_contract)
         stage.outputs = {
             "passed": result.passed,
             "error_count": len(result.errors),
@@ -648,8 +743,108 @@ class AskDataPipeline:
         trace.add_stage(stage)
         return result
 
+    def _stage_gate_repair(
+        self,
+        *,
+        final_sql: str,
+        sql_source: str,
+        template_sql: str,
+        query_plan: QueryPlan,
+        schema_graph: SchemaGraph,
+        safety_result: SqlSafetyResult,
+        trace: PipelineTrace,
+    ) -> tuple[str, str, SqlSafetyResult, dict[str, Any]]:
+        """Repair or fall back before an unsafe candidate reaches an executor."""
+        t0 = _now_ms()
+        stage = PipelineStageLog(name="gate_repair")
+        payload: dict[str, Any] = {
+            "attempted": False,
+            "initial_gate_passed": safety_result.passed,
+            "initial_gate_errors": list(safety_result.errors),
+            "repair_adopted": False,
+            "fallback_used": False,
+            "final_sql_source": sql_source,
+        }
+        if safety_result.passed:
+            payload["reason"] = "initial_gate_passed"
+            stage.outputs = payload
+            stage.status = "skipped"
+            stage.summary = "skipped: initial gate passed"
+            stage.latency_ms = _now_ms() - t0
+            trace.add_stage(stage)
+            return final_sql, sql_source, safety_result, payload
+
+        payload["attempted"] = True
+        repair = self.sql_repairer.repair(
+            sql=final_sql,
+            semantic_contract=query_plan.semantic_contract,
+            schema_graph=schema_graph,
+            errors=safety_result.errors,
+        )
+        payload["static_repair"] = {
+            "repaired": repair.repaired,
+            "fixes": repair.fixes,
+        }
+        if repair.repaired:
+            repaired_safety = self._validate_sql(
+                repair.sql, schema_graph, query_plan.semantic_contract,
+            )
+            payload["repaired_gate"] = {
+                "passed": repaired_safety.passed,
+                "errors": list(repaired_safety.errors),
+            }
+            if repaired_safety.passed:
+                repaired_source = f"{sql_source}_gate_repaired"
+                payload.update(
+                    repair_adopted=True,
+                    final_sql_source=repaired_source,
+                    final_gate_passed=True,
+                )
+                stage.outputs = payload
+                stage.summary = f"adopted static repair: {repair.fixes}"
+                stage.latency_ms = _now_ms() - t0
+                trace.add_stage(stage)
+                return repair.sql, repaired_source, repaired_safety, payload
+
+        if sql_source != "template" and template_sql.strip() != final_sql.strip():
+            template_safety = self._validate_sql(
+                template_sql, schema_graph, query_plan.semantic_contract,
+            )
+            payload["template_gate"] = {
+                "passed": template_safety.passed,
+                "errors": list(template_safety.errors),
+            }
+            if template_safety.passed:
+                payload.update(
+                    fallback_used=True,
+                    final_sql_source="template_gate_fallback",
+                    final_gate_passed=True,
+                )
+                stage.outputs = payload
+                stage.summary = "adopted template fallback after gate failure"
+                stage.latency_ms = _now_ms() - t0
+                trace.add_stage(stage)
+                return template_sql, "template_gate_fallback", template_safety, payload
+
+        payload.update(
+            final_gate_passed=False,
+            execution_decision="blocked_by_safety_gate",
+        )
+        stage.outputs = payload
+        stage.status = "warning"
+        stage.errors = list(safety_result.errors)
+        stage.summary = "gate repair unavailable; execution blocked"
+        stage.latency_ms = _now_ms() - t0
+        trace.add_stage(stage)
+        return final_sql, sql_source, safety_result, payload
+
     def _stage_sql_execution(
-        self, sql: str, trace: PipelineTrace, *, database: str = "soyoung_dw",
+        self,
+        sql: str,
+        safety_result: SqlSafetyResult,
+        trace: PipelineTrace,
+        *,
+        database: str = "soyoung_dw",
     ) -> SqlExecutionResult:
         t0 = _now_ms()
         stage = PipelineStageLog(
@@ -658,17 +853,26 @@ class AskDataPipeline:
                 "database": database,
                 "mode": self.executor.mode,
                 "enabled": self.executor.enabled,
+                "gate_passed": safety_result.passed,
             },
         )
-        request = SqlExecutionRequest(
-            sql=sql,
-            database=database,
-            mode=self.executor.mode,
-            timeout_seconds=settings.execution_timeout_seconds,
-            max_rows=settings.execution_max_rows,
-        )
-        result = self.executor.execute(request)
+        if safety_result.passed:
+            result = self._execute_sql(
+                sql,
+                database=database,
+                safety_result=safety_result,
+            )
+            decision = "allowed"
+        else:
+            result = self._blocked_execution_result(
+                sql=sql,
+                database=database,
+                safety_errors=safety_result.errors,
+            )
+            decision = "blocked_by_safety_gate"
         stage.outputs = {
+            "decision": decision,
+            "gate_errors": list(safety_result.errors),
             "enabled": result.enabled,
             "mode": result.mode,
             "status": result.status,
@@ -679,7 +883,7 @@ class AskDataPipeline:
         }
         if result.error:
             stage.errors.append(result.error)
-        if result.status == "skipped":
+        if result.status in {"skipped", "blocked"}:
             stage.status = "skipped"
         elif result.status != "success":
             stage.status = "warning" if result.dry_run else "error"
@@ -804,6 +1008,7 @@ class AskDataPipeline:
                 current_sql=final_sql,
                 current_sql_source=sql_source,
                 query_plan=query_plan,
+                schema_graph=schema_graph,
                 payload=payload,
             )
             if fallback is not None:
@@ -835,7 +1040,9 @@ class AskDataPipeline:
             )
             payload["semantic_rebuild"] = rebuild.to_dict()
             if rebuild.rebuilt:
-                rebuilt_safety = self.sql_safety_gate.validate(rebuild.sql, schema_graph)
+                rebuilt_safety = self._validate_sql(
+                    rebuild.sql, schema_graph, query_plan.semantic_contract,
+                )
                 payload["rebuilt_safety"] = {
                     "passed": rebuilt_safety.passed,
                     "errors": rebuilt_safety.errors,
@@ -843,6 +1050,8 @@ class AskDataPipeline:
                 if rebuilt_safety.passed:
                     rebuilt_execution = self._execute_sql(
                         rebuild.sql,
+                        schema_graph=schema_graph,
+                        semantic_contract=query_plan.semantic_contract,
                         database=self._query_plan_database(query_plan),
                     )
                     rebuilt_validation = self.result_validator.validate(
@@ -879,7 +1088,9 @@ class AskDataPipeline:
         }
 
         if repair.repaired:
-            repaired_safety = self.sql_safety_gate.validate(repair.sql, schema_graph)
+            repaired_safety = self._validate_sql(
+                repair.sql, schema_graph, query_plan.semantic_contract,
+            )
             payload["repaired_safety"] = {
                 "passed": repaired_safety.passed,
                 "errors": repaired_safety.errors,
@@ -887,6 +1098,8 @@ class AskDataPipeline:
             if repaired_safety.passed:
                 repaired_execution = self._execute_sql(
                     repair.sql,
+                    schema_graph=schema_graph,
+                    semantic_contract=query_plan.semantic_contract,
                     database=self._query_plan_database(query_plan),
                 )
                 repaired_validation = self.result_validator.validate(
@@ -911,6 +1124,7 @@ class AskDataPipeline:
                 current_sql=final_sql,
                 current_sql_source=sql_source,
                 query_plan=query_plan,
+                schema_graph=schema_graph,
                 payload=payload,
             )
             if fallback is not None:
@@ -977,6 +1191,7 @@ class AskDataPipeline:
         current_sql: str,
         current_sql_source: str,
         query_plan: QueryPlan,
+        schema_graph: SchemaGraph,
         payload: dict[str, Any],
     ) -> tuple[str, str, SqlExecutionResult, ResultValidationResult] | None:
         if not template_sql:
@@ -984,9 +1199,20 @@ class AskDataPipeline:
         if current_sql_source == "template" and template_sql.strip() == current_sql.strip():
             return None
 
+        template_safety = self._validate_sql(
+            template_sql, schema_graph, query_plan.semantic_contract,
+        )
+        payload["fallback_gate"] = {
+            "passed": template_safety.passed,
+            "errors": list(template_safety.errors),
+        }
+        if not template_safety.passed:
+            return None
+
         fallback_execution = self._execute_sql(
             template_sql,
             database=self._query_plan_database(query_plan),
+            safety_result=template_safety,
         )
         fallback_validation = self.result_validator.validate(
             sql=template_sql,
@@ -999,8 +1225,25 @@ class AskDataPipeline:
         return template_sql, "template_fallback", fallback_execution, fallback_validation
 
     def _execute_sql(
-        self, sql: str, *, database: str = "soyoung_dw",
+        self,
+        sql: str,
+        *,
+        database: str = "soyoung_dw",
+        schema_graph: SchemaGraph | None = None,
+        safety_result: SqlSafetyResult | None = None,
+        semantic_contract: SemanticContract | None = None,
     ) -> SqlExecutionResult:
+        if safety_result is None:
+            if schema_graph is None:
+                raise ValueError("schema_graph is required when safety_result is not provided")
+            safety_result = self._validate_sql(sql, schema_graph, semantic_contract)
+        if not safety_result.passed:
+            return self._blocked_execution_result(
+                sql=sql,
+                database=database,
+                safety_errors=safety_result.errors,
+            )
+
         request = SqlExecutionRequest(
             sql=sql,
             database=database,
@@ -1009,6 +1252,42 @@ class AskDataPipeline:
             max_rows=settings.execution_max_rows,
         )
         return self.executor.execute(request)
+
+    def _validate_sql(
+        self,
+        sql: str,
+        schema_graph: SchemaGraph,
+        semantic_contract: SemanticContract | None,
+    ) -> SqlSafetyResult:
+        """Keep test/custom gates compatible while the Contract API rolls out."""
+        try:
+            return self.sql_safety_gate.validate(
+                sql,
+                schema_graph,
+                semantic_contract=semantic_contract,
+            )
+        except TypeError as exc:
+            if "semantic_contract" not in str(exc):
+                raise
+            return self.sql_safety_gate.validate(sql, schema_graph)
+
+    def _blocked_execution_result(
+        self,
+        *,
+        sql: str,
+        database: str,
+        safety_errors: list[str],
+    ) -> SqlExecutionResult:
+        detail = ";".join(safety_errors[:5]) or "gate_failed"
+        return SqlExecutionResult(
+            enabled=False,
+            mode=self.executor.mode,
+            status="blocked",
+            database=database,
+            sql=sql,
+            error=f"execution_blocked_by_safety_gate:{detail}",
+            dry_run=True,
+        )
 
     # ------------------------------------------------------------------
     # helpers

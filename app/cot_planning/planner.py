@@ -251,7 +251,9 @@ class QueryPlanner:
                 augmented.append(metric)
 
         payment_context = any(term in question for term in ("支付", "付了", "付的", "GMV", "付款", "下单"))
-        if "待核销" in question or "没核销" in question:
+        unverified_context = any(term in question for term in ("待核销", "没核销", "未核销"))
+        upgrade_context = "升单" in question
+        if unverified_context:
             if any(term in question for term in ("服务点", "点数", "多少点")):
                 add("unverified_service_point_count")
             elif any(term in question for term in ("订单数", "订单量", "单量", "多少单")):
@@ -266,8 +268,33 @@ class QueryPlanner:
         if is_item_income_progress_question(question):
             add(ITEM_INCOME_PROGRESS_METRIC)
 
-        if payment_context and any(term in question for term in ("支付", "付了", "GMV")):
+        if upgrade_context:
+            if any(term in question for term in ("订单数", "订单量", "单量", "多少单")):
+                add("upgrade_order_count")
+            elif any(term in question for term in ("人数", "用户数", "多少人")):
+                add("upgrade_user_count")
+            elif "人次" in question:
+                add("upgrade_visit_count")
+            elif any(term in question for term in ("收入", "金额", "GMV")):
+                add("upgrade_execution_income")
+
+        if any(term in question for term in ("品项毛利额", "毛利额")):
+            add("item_gross_margin_amount")
+        if "品项总成本" in question or "总成本" in question:
+            add("item_total_cost")
+        if "医护手工费" in question or "手工费" in question:
+            add("item_manual_fee")
+        if "高值耗材成本" in question or "耗材成本" in question:
+            add("item_ware_cost")
+
+        if payment_context and (
+            any(term in question for term in ("支付收入", "支付金额", "支付额", "收款", "流水", "付了多少"))
+            or "支付GMV" in question.upper()
+            or "支付 GMV" in question.upper()
+        ):
             add("payment_gmv")
+        if payment_context and any(term in question for term in ("支付人次", "支付用户人次", "支付日用户数")):
+            add("payment_visit_count")
         if payment_context and any(term in question for term in ("支付人数", "多少人付", "付的人")):
             add("payment_user_count")
         if payment_context and any(term in question for term in ("支付订单数", "支付单量", "成交订单数", "下单数")):
@@ -284,22 +311,35 @@ class QueryPlanner:
             "成交后收入",
         )
         if any(term in question for term in execution_income_terms) or (
-            "收入" in question and "支付" not in question
+            "收入" in question and "支付" not in question and not unverified_context
         ):
             add("execution_income")
-        if any(term in question for term in ("核销服务点", "核销点数", "消耗点数", "服务点", "点数")) and "待核销" not in question:
+        if (
+            any(term in question for term in ("核销服务点", "核销点数", "消耗点数", "服务点", "点数"))
+            and not unverified_context
+            and not upgrade_context
+        ):
             add("execution_service_point_count")
-        if any(term in question for term in ("核销订单数", "核销单量", "消耗订单数", "核销了多少单")):
+        if (
+            any(term in question for term in ("核销订单数", "核销单量", "消耗订单数", "核销了多少单"))
+            and not unverified_context
+            and not upgrade_context
+        ):
             add("execution_order_count")
         if any(term in question for term in ("单服务点收入", "点均收入", "每个服务点收入", "服务点收入")):
             add("income_per_service_point")
         if any(term in question for term in ("人均核销服务点", "人均服务点", "人均消耗点数", "人均点数")):
             add("service_points_per_user")
-        if "核销GMV" in question:
+        if "核销GMV" in question.upper():
             add("execution_gmv")
-        if "人次" in question:
+        if "人次" in question and not payment_context and not unverified_context and not upgrade_context:
             add("execution_visit_count")
-        if any(term in question for term in ("核销人数", "核销人头", "涉及多少客人")):
+        if (
+            any(term in question for term in ("核销人数", "核销人头", "涉及多少客人"))
+            and not payment_context
+            and not unverified_context
+            and not upgrade_context
+        ):
             add("execution_user_count")
         if "客单价" in question and "支付" not in question:
             add("execution_aov_by_visit")
@@ -415,6 +455,8 @@ class QueryPlanner:
             "execution_metric_summary_30d",
             "payment_metric_summary_30d",
             "unverified_inventory_summary",
+            "upgrade_execution_30d",
+            "item_gross_margin_summary",
         }:
             return self._delta_template_case(question, semantic_contract.template_id)
         if semantic_contract and semantic_contract.template_id in {
@@ -529,6 +571,45 @@ class QueryPlanner:
                 "risk_flags": [
                     "待核销是 T-1 库存快照，不按 pay_date 或 executed_date 框发生期",
                     "待核销服务点使用 left_num，待核销金额使用 left_gmv",
+                ],
+            }
+        if template_id == "upgrade_execution_30d":
+            return {
+                "case_id": "Q_SEMANTIC_UPGRADE_ATOMIC",
+                "template_id": template_id,
+                "question": question,
+                "business_domain": "连锁经营-升单指标",
+                "metrics": self._augment_metrics_from_question(question, []),
+                "dimensions": self._semantic_dimensions_from_question(question),
+                "source_tables": [
+                    "soyoung_dw.dm_opt_qy_user_execution_record_all_d",
+                    "soyoung_dw.dim_qy_tenant_info_all_d",
+                ],
+                "risk_flags": [
+                    "升单指标必须过滤 is_up = 1",
+                    "升单订单数使用 main_order_id，升单人数使用 customer_id，升单人次使用 verify_date_id",
+                ],
+            }
+        if template_id == "item_gross_margin_summary":
+            return {
+                "case_id": "Q_SEMANTIC_ITEM_GROSS_MARGIN",
+                "template_id": template_id,
+                "question": question,
+                "business_domain": "连锁经营-品项毛利成本",
+                "metrics": self._augment_metrics_from_question(question, []),
+                "dimensions": [
+                    {
+                        "field": "standard_name",
+                        "alias": "品项",
+                        "source_table": "soyoung_dw.dws_opt_qy_gross_margin_stats_all_d",
+                    }
+                ],
+                "source_tables": [
+                    "soyoung_dw.dws_opt_qy_gross_margin_stats_all_d",
+                ],
+                "risk_flags": [
+                    "品项总成本使用 ware_manual_cost，不是单独 ware_cost",
+                    "品项毛利成本类问题直接使用毛利统计表，不需要 join 核销明细表",
                 ],
             }
         if template_id == "execution_income_summary_30d":

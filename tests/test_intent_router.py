@@ -4,6 +4,16 @@ from app.cot_planning.intent_router import IntentRouter
 from app.knowledge_indexer.retrieval_context import RetrievalContext, RetrievalHit
 
 
+class FakeRouterClient:
+    def __init__(self, response):
+        self.response = response
+        self.calls = 0
+
+    def chat_json(self, **_kwargs):
+        self.calls += 1
+        return self.response
+
+
 class IntentRouterTestCase(unittest.TestCase):
     def test_routes_field_question_to_schema_explain(self):
         context = RetrievalContext(
@@ -82,13 +92,14 @@ class IntentRouterTestCase(unittest.TestCase):
 
         self.assertEqual(result.intent, "schema_explain")
 
-    def test_routes_unsupported_question_to_unknown(self):
+    def test_routes_unsupported_question_to_reject_workflow(self):
         context = RetrievalContext(query="天气对门店收入的影响")
 
         result = IntentRouter().route("天气对门店收入的影响", context)
 
-        self.assertEqual(result.intent, "unknown")
+        self.assertEqual(result.intent, "unsupported")
         self.assertGreaterEqual(result.confidence, 0.5)
+        self.assertEqual(result.workflow, "reject")
 
     def test_routes_metric_query_to_nl2sql(self):
         context = RetrievalContext(
@@ -114,6 +125,88 @@ class IntentRouterTestCase(unittest.TestCase):
         result = IntentRouter().route("最近30天门店核销收入TOP10", context)
 
         self.assertEqual(result.intent, "nl2sql")
+        self.assertEqual(result.query_shape, "ranking")
+        self.assertFalse(result.is_ambiguous)
+
+    def test_routes_diagnosis_to_capability_boundary(self):
+        context = RetrievalContext(query="为什么昨天门店收入下降")
+
+        result = IntentRouter().route("为什么昨天门店收入下降", context)
+
+        self.assertEqual(result.intent, "diagnosis")
+        self.assertEqual(result.workflow, "diagnosis_boundary")
+
+    def test_ambiguous_route_does_not_generate_sql_when_llm_is_disabled(self):
+        context = RetrievalContext(
+            query="昨天核销收入和支付GMV有什么区别",
+            metrics=[
+                RetrievalHit(
+                    document="指标：核销收入",
+                    metadata={"asset_type": "metric", "canonical": "execution_income"},
+                    distance=0.1,
+                    rerank_score=20.0,
+                )
+            ],
+        )
+
+        result = IntentRouter().route("昨天核销收入和支付GMV有什么区别", context)
+
+        self.assertEqual(result.intent, "caliber_explain")
+        self.assertTrue(result.is_ambiguous)
+        self.assertIn("nl2sql", result.candidates)
+        self.assertFalse(result.llm_used)
+
+    def test_llm_only_resolves_ambiguous_route_with_whitelisted_json(self):
+        client = FakeRouterClient(
+            {
+                "intent": "caliber_explain",
+                "query_shape": "",
+                "confidence": "high",
+                "reason": "用户在询问两个指标的口径区别",
+            }
+        )
+        context = RetrievalContext(
+            query="昨天核销收入和支付GMV有什么区别",
+            metrics=[
+                RetrievalHit(
+                    document="指标：核销收入",
+                    metadata={"asset_type": "metric", "canonical": "execution_income"},
+                    distance=0.1,
+                    rerank_score=20.0,
+                )
+            ],
+        )
+
+        result = IntentRouter(enabled=True, model="router-test", client=client).route(
+            "昨天核销收入和支付GMV有什么区别", context
+        )
+
+        self.assertEqual(result.intent, "caliber_explain")
+        self.assertFalse(result.is_ambiguous)
+        self.assertTrue(result.llm_used)
+        self.assertEqual(client.calls, 1)
+
+    def test_llm_is_not_called_for_a_clear_deterministic_query(self):
+        client = FakeRouterClient({})
+        context = RetrievalContext(
+            query="最近30天门店核销收入TOP10",
+            metrics=[
+                RetrievalHit(
+                    document="指标：核销收入",
+                    metadata={"asset_type": "metric", "canonical": "execution_income"},
+                    distance=0.1,
+                    rerank_score=20.0,
+                )
+            ],
+        )
+
+        result = IntentRouter(enabled=True, model="router-test", client=client).route(
+            "最近30天门店核销收入TOP10", context
+        )
+
+        self.assertEqual(result.intent, "nl2sql")
+        self.assertFalse(result.llm_used)
+        self.assertEqual(client.calls, 0)
 
 
 if __name__ == "__main__":

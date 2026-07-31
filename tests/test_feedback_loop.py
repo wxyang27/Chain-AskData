@@ -3,7 +3,10 @@ from app.execution.base import SqlExecutor
 from app.reflection.repair_policy import RepairPolicy
 from app.reflection.result_validator import ResultValidator
 from app.models.query import DimensionPlan, MetricPlan, QueryPlan
+from app.askdata_pipeline.objects import PipelineTrace
 from app.askdata_pipeline.pipeline import AskDataPipeline
+from app.sql.repairer import SqlRepairResult
+from app.sql.safety_gate import SqlSafetyResult
 
 
 def _plan(question: str = "最近30天各门店核销收入 TOP10") -> QueryPlan:
@@ -229,6 +232,52 @@ class FailingExecutor(SqlExecutor):
         )
 
 
+class CountingExecutor(SqlExecutor):
+    def __init__(self):
+        self.calls = 0
+
+    @property
+    def mode(self) -> str:
+        return "mock"
+
+    @property
+    def enabled(self) -> bool:
+        return True
+
+    def execute(self, request):
+        self.calls += 1
+        return SqlExecutionResult(
+            enabled=True,
+            mode="mock",
+            status="success",
+            sql=request.sql,
+        )
+
+
+class AlwaysFailGate:
+    def validate(self, _sql, _schema_graph):
+        return SqlSafetyResult(
+            passed=False,
+            errors=["test_gate_failure"],
+        )
+
+
+class UnsafeMarkerGate:
+    def validate(self, sql, _schema_graph):
+        if sql == "unsafe_sql":
+            return SqlSafetyResult(passed=False, errors=["test_gate_failure"])
+        return SqlSafetyResult(passed=True)
+
+
+class RepairUnsafeMarker:
+    def repair(self, **_kwargs):
+        return SqlRepairResult(
+            sql="safe_sql",
+            repaired=True,
+            fixes=["replace_unsafe_marker"],
+        )
+
+
 def test_pipeline_records_repair_attempt_when_execution_fails():
     pipeline = AskDataPipeline()
     pipeline.llm_sql_generator.enabled = False
@@ -248,3 +297,47 @@ def test_pipeline_records_repair_attempt_when_execution_fails():
         == "static_repair_then_template_fallback"
     )
     assert "static_repair" in result.repair_attempt["repair_steps"]
+
+
+def test_pipeline_blocks_executor_when_final_gate_fails():
+    pipeline = AskDataPipeline()
+    pipeline.llm_sql_generator.enabled = False
+    pipeline.sql_safety_gate = AlwaysFailGate()
+    executor = CountingExecutor()
+    pipeline.executor = executor
+
+    result = pipeline.run("最近30天各门店核销收入 TOP10")
+
+    execution_stage = next(stage for stage in result.trace.stages if stage.name == "execution")
+    assert executor.calls == 0
+    assert result.execution_result.status == "blocked"
+    assert result.execution_result.enabled is False
+    assert "execution_blocked_by_safety_gate" in result.execution_result.error
+    assert result.result_validation.status == "blocked"
+    assert result.validation.passed is False
+    assert "execution_blocked_by_safety_gate" in result.validation.errors
+    assert result.repair_attempt["execution_decision"] == "blocked_by_safety_gate"
+    assert execution_stage.outputs["decision"] == "blocked_by_safety_gate"
+
+
+def test_gate_repair_revalidates_before_adopting_sql():
+    pipeline = AskDataPipeline()
+    pipeline.sql_safety_gate = UnsafeMarkerGate()
+    pipeline.sql_repairer = RepairUnsafeMarker()
+    initial_safety = pipeline.sql_safety_gate.validate("unsafe_sql", None)
+
+    sql, source, safety, payload = pipeline._stage_gate_repair(
+        final_sql="unsafe_sql",
+        sql_source="llm",
+        template_sql="unsafe_sql",
+        query_plan=_plan(),
+        schema_graph=None,
+        safety_result=initial_safety,
+        trace=PipelineTrace(question="test"),
+    )
+
+    assert sql == "safe_sql"
+    assert source == "llm_gate_repaired"
+    assert safety.passed is True
+    assert payload["repair_adopted"] is True
+    assert payload["repaired_gate"]["passed"] is True

@@ -41,6 +41,46 @@ class CoTSemantics(BaseModel):
     top_n: int | None = None
 
 
+class TimeRequirement(BaseModel):
+    """A business or snapshot time constraint that SQL must preserve."""
+
+    field: str
+    semantic_type: str = "business_date"
+    operator: str = "between"
+    start_expr: str = ""
+    end_expr: str = ""
+    grain: str = "day"
+    source: str = "semantic_contract"
+
+
+class DimensionRequirement(BaseModel):
+    """A governed dimension and its role in the expected result."""
+
+    field: str
+    role: str = "breakdown"
+    values: list[str] = Field(default_factory=list)
+    allowed_output_shapes: list[str] = Field(default_factory=lambda: ["grouped_rows"])
+
+
+class PredicateRequirement(BaseModel):
+    """A structured predicate compiled from metric caliber or user wording."""
+
+    field: str
+    operator: str = "="
+    values: list[str] = Field(default_factory=list)
+    source: str = "user"
+    raw_expression: str = ""
+
+
+class OutputRequirement(BaseModel):
+    """The expected relational shape of the final query."""
+
+    shape: str = "aggregate"
+    top_n: int | None = None
+    order_by_metric: str = ""
+    order_direction: str = ""
+
+
 class SemanticContract(BaseModel):
     """Lightweight business semantics normalized from the user question.
 
@@ -57,6 +97,13 @@ class SemanticContract(BaseModel):
     required_fields: list[str] = Field(default_factory=list)
     reject_reason: str = ""
     template_id: str = ""
+    time_constraints: list[TimeRequirement] = Field(default_factory=list)
+    dimension_requirements: list[DimensionRequirement] = Field(default_factory=list)
+    predicates: list[PredicateRequirement] = Field(default_factory=list)
+    output: OutputRequirement = Field(default_factory=OutputRequirement)
+    top_n: int | None = None
+    grain: str = ""
+    calculation: str = ""
 
 
 class QueryPlanCoT(BaseModel):

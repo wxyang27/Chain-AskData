@@ -1,3 +1,4 @@
+from app.cot_planning.semantic_contract import SemanticContractBuilder
 from app.models.query import QueryPlan
 from app.sql_generation.template_generator import SqlGenerator
 
@@ -24,6 +25,64 @@ def test_template_preserves_new_old_dimension_when_channel_filter_is_added():
     assert "CASE WHEN is_new = 1" in sql
     assert "cx_first_channel = '私域'" in sql
     assert "GROUP BY CASE WHEN is_new = 1" in sql
+
+
+def test_template_uses_contract_exact_yesterday_for_new_old_income():
+    question = "昨天新老客收入"
+    plan = _minimal_plan(question, "new_old_customer_execution_30d")
+    plan.semantic_contract = SemanticContractBuilder().build(question)
+
+    sql = SqlGenerator().generate(plan)
+
+    assert "executed_date = DATE_SUB(CURRENT_DATE(), 1)" in sql
+    assert "executed_date BETWEEN DATE_SUB(CURRENT_DATE(),30)" not in sql
+    assert "CASE WHEN is_new = 1" in sql
+    assert "GROUP BY CASE WHEN is_new = 1" in sql
+
+
+def test_parameterized_template_prefers_contract_filter_over_question_fallback():
+    plan = _minimal_plan(
+        "最近30天北京整体支付GMV是多少？",
+        "payment_gmv_summary_30d",
+    )
+    plan.semantic_contract = SemanticContractBuilder().build(
+        "最近30天上海整体支付GMV是多少？"
+    )
+
+    sql = SqlGenerator().generate(plan)
+
+    assert "city_name LIKE '%上海%'" in sql
+    assert "city_name LIKE '%北京%'" not in sql
+
+
+def test_parameterized_template_prefers_contract_top_n_over_question():
+    question = "最近30天各门店核销收入 TOP10"
+    plan = _minimal_plan(question, "store_income_top10_30d")
+    plan.semantic_contract = SemanticContractBuilder().build(question)
+    plan.semantic_contract.top_n = 3
+    plan.semantic_contract.output.top_n = 3
+
+    sql = SqlGenerator().generate(plan)
+
+    assert "ORDER BY 核销收入 DESC" in sql
+    assert "LIMIT 3" in sql
+    assert "LIMIT 10" not in sql
+
+
+def test_parameterized_filter_dimension_does_not_become_group_by():
+    question = "本周私域新客核销收入是多少？"
+    plan = _minimal_plan(
+        question,
+        "private_new_customer_income_this_week",
+        time_range="本周",
+    )
+    plan.semantic_contract = SemanticContractBuilder().build(question)
+
+    sql = SqlGenerator().generate(plan)
+
+    assert "cx_first_channel = '私域'" in sql
+    assert "is_new = 1" in sql
+    assert "GROUP BY" not in sql
 
 
 def test_template_adds_city_filter_to_single_table_zero_income_query():
@@ -159,6 +218,27 @@ def test_template_does_not_treat_topn_store_dimension_as_named_store_filter():
     assert "LIMIT 3" in sql
 
 
+def test_template_generates_compact_area_item_store_topn_from_contract():
+    question = "本周华北地区奇迹胶原核销收入门店top5"
+    contract = SemanticContractBuilder().build(question)
+    plan = _minimal_plan(question, contract.template_id, time_range="本周")
+    plan.semantic_contract = contract
+
+    sql = SqlGenerator().generate(plan)
+
+    assert contract.template_id == "store_income_top10_30d"
+    assert "b.sy_hospital_name AS 门店" in sql
+    assert "SUM(exe_income) AS 核销收入" in sql
+    assert "b.area_name LIKE '%华北%'" in sql
+    assert "a.standard_name REGEXP '奇迹胶原'" in sql
+    assert "a.executed_date >=" in sql
+    assert "a.executed_date <=" in sql
+    assert "GROUP BY b.sy_hospital_name" in sql
+    assert "ORDER BY 核销收入 DESC" in sql
+    assert "LIMIT 5" in sql
+    assert "sy_hospital_name LIKE" not in sql
+
+
 def test_template_generates_payment_store_breakdown_without_top_from_semantic_contract():
     plan = _minimal_plan(
         "本月各门店支付GMV",
@@ -239,6 +319,52 @@ def test_template_generates_p0_order_and_unverified_metric_clusters():
     assert "pay_date" not in unverified_sql
     assert "executed_date" not in unverified_sql
     assert "LIMIT 5" in unverified_sql
+
+
+def test_template_generates_atomic_payment_and_unverified_metrics_without_bleed():
+    payment_visit_plan = _minimal_plan("支付人次", "payment_metric_summary_30d")
+    payment_visit_plan.semantic_contract = SemanticContractBuilder().build("支付人次")
+    payment_visit_sql = SqlGenerator().generate(payment_visit_plan)
+
+    assert "COUNT(DISTINCT CONCAT(CAST(a.uid AS STRING), '_', CAST(a.pay_date AS STRING))) AS 支付人次" in payment_visit_sql
+    assert "SUM(a.pay_gmv) AS 支付GMV" not in payment_visit_sql
+
+    payment_order_plan = _minimal_plan("支付订单数", "payment_metric_summary_30d")
+    payment_order_plan.semantic_contract = SemanticContractBuilder().build("支付订单数")
+    payment_order_sql = SqlGenerator().generate(payment_order_plan)
+
+    assert "COUNT(DISTINCT a.main_order_id) AS 支付订单数" in payment_order_sql
+    assert "SUM(a.pay_gmv) AS 支付GMV" not in payment_order_sql
+
+    unverified_order_plan = _minimal_plan("待核销订单数", "unverified_inventory_summary")
+    unverified_order_plan.semantic_contract = SemanticContractBuilder().build("待核销订单数")
+    unverified_order_sql = SqlGenerator().generate(unverified_order_plan)
+
+    assert "COUNT(DISTINCT a.main_order_id) AS 待核销订单数" in unverified_order_sql
+    assert "left_num > 0" in unverified_order_sql
+    assert "pay_date" not in unverified_order_sql
+    assert "executed_date" not in unverified_order_sql
+
+
+def test_template_generates_upgrade_order_count_and_item_total_cost():
+    upgrade_plan = _minimal_plan("升单订单数", "upgrade_execution_30d")
+    upgrade_plan.semantic_contract = SemanticContractBuilder().build("升单订单数")
+    upgrade_sql = SqlGenerator().generate(upgrade_plan)
+
+    assert "COUNT(DISTINCT a.main_order_id) AS 升单订单数" in upgrade_sql
+    assert "a.is_up = 1" in upgrade_sql
+    assert "COUNT(DISTINCT a.customer_id) AS 升单人数" not in upgrade_sql
+
+    cost_plan = _minimal_plan("品项总成本", "item_gross_margin_summary")
+    cost_plan.semantic_contract = SemanticContractBuilder().build("品项总成本")
+    cost_sql = SqlGenerator().generate(cost_plan)
+
+    assert "SELECT  standard_name," in cost_sql
+    assert "standard_name AS 品项" not in cost_sql
+    assert "FROM    soyoung_dw.dws_opt_qy_gross_margin_stats_all_d" in cost_sql
+    assert "SUM(ware_manual_cost) AS 品项总成本" in cost_sql
+    assert "ware_cost) AS 品项总成本" not in cost_sql
+    assert "dm_opt_qy_user_execution_record_all_d" not in cost_sql
 
 
 def test_template_generates_p1_efficiency_metric_clusters():

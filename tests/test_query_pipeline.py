@@ -154,6 +154,18 @@ class QueryPipelineTestCase(unittest.TestCase):
             ],
         )
 
+    def test_atomic_item_gross_margin_amount_generates_sql(self):
+        self.assert_sql_case(
+            "品项毛利额",
+            "item_gross_margin_summary",
+            [
+                "standard_name",
+                "SUM(gross_margin_amt) AS 品项毛利额",
+                "FROM    soyoung_dw.dws_opt_qy_gross_margin_stats_all_d",
+                "GROUP BY standard_name",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,8 @@ import pytest
 
 from app.sql_generation.llm_generator import LLMSqlGenerator, LLMSqlResult
 from app.sql.safety_gate import SqlSafetyGate, SqlSafetyResult
-from app.models.query import CoTSemantics, QueryPlanCoT, SemanticContract
+from app.models.query import CoTSemantics, QueryPlanCoT
+from app.cot_planning.semantic_contract import SemanticContractBuilder
 from app.schema_graph.graph import SchemaGraph
 
 
@@ -118,6 +119,68 @@ class TestSqlSafetyGate:
     def test_accepts_valid_single_table_sql(self):
         result = self.gate.validate(VALID_SQL_SINGLE_TABLE, self.sg)
         assert result.passed is True
+
+    def test_contract_rejects_last_30d_for_yesterday_new_old_request(self):
+        contract = SemanticContractBuilder().build("昨天新老客收入")
+        sg = replace(self.sg, query="昨天新老客收入")
+        sql = """SELECT CASE WHEN is_new = 1 THEN '新客' ELSE '老客' END AS 新老客类型,
+       SUM(exe_income) AS 核销收入
+FROM soyoung_dw.dm_opt_qy_user_execution_record_all_d
+WHERE dp = DATE_SUB(CURRENT_DATE(),1)
+AND is_valid = 1
+AND executed_date BETWEEN DATE_SUB(CURRENT_DATE(),30) AND DATE_SUB(CURRENT_DATE(),1)
+GROUP BY CASE WHEN is_new = 1 THEN '新客' ELSE '老客' END"""
+
+        result = self.gate.validate(sql, sg, contract)
+
+        assert result.passed is False
+        assert "contract_time_mismatch:executed_date:expected_exact_date" in result.errors
+
+    def test_contract_accepts_grouped_yesterday_new_old_request(self):
+        contract = SemanticContractBuilder().build("昨天新老客收入")
+        sg = replace(self.sg, query="昨天新老客收入")
+        sql = """SELECT CASE WHEN is_new = 1 THEN '新客' ELSE '老客' END AS 新老客类型,
+       SUM(exe_income) AS 核销收入
+FROM soyoung_dw.dm_opt_qy_user_execution_record_all_d
+WHERE dp = DATE_SUB(CURRENT_DATE(),1)
+AND is_valid = 1
+AND executed_date = DATE_SUB(CURRENT_DATE(),1)
+GROUP BY CASE WHEN is_new = 1 THEN '新客' ELSE '老客' END"""
+
+        result = self.gate.validate(sql, sg, contract)
+
+        assert result.passed is True
+
+    def test_contract_accepts_new_old_conditional_aggregation(self):
+        contract = SemanticContractBuilder().build("昨天新老客收入")
+        sg = replace(self.sg, query="昨天新老客收入")
+        sql = """SELECT
+       SUM(CASE WHEN is_new = 1 THEN exe_income ELSE 0 END) AS 新客核销收入,
+       SUM(CASE WHEN is_new = 0 THEN exe_income ELSE 0 END) AS 老客核销收入
+FROM soyoung_dw.dm_opt_qy_user_execution_record_all_d
+WHERE dp = DATE_SUB(CURRENT_DATE(),1)
+AND is_valid = 1
+AND executed_date = DATE_SUB(CURRENT_DATE(),1)"""
+
+        result = self.gate.validate(sql, sg, contract)
+
+        assert result.passed is True
+
+    def test_contract_reports_missing_metric_required_predicate(self):
+        contract = SemanticContractBuilder().build("昨天新老客收入")
+        sg = replace(self.sg, query="昨天新老客收入")
+        sql = """SELECT CASE WHEN is_new = 1 THEN '新客' ELSE '老客' END AS 新老客类型,
+       SUM(exe_income) AS 核销收入
+FROM soyoung_dw.dm_opt_qy_user_execution_record_all_d
+WHERE dp = DATE_SUB(CURRENT_DATE(),1)
+AND executed_date = DATE_SUB(CURRENT_DATE(),1)
+GROUP BY CASE WHEN is_new = 1 THEN '新客' ELSE '老客' END"""
+
+        result = self.gate.validate(sql, sg, contract)
+
+        assert (
+            "contract_missing_predicate:metric_required:is_valid:=" in result.errors
+        )
 
     def test_rejects_insert_statement(self):
         result = self.gate.validate(
@@ -549,6 +612,33 @@ class TestLLMSqlGenerator:
         assert "dm_opt_qy_user_execution_record_all_d" in str(result.used_tables)
         assert "昨日核销收入汇总" in result.explanation
 
+    def test_formats_one_line_llm_sql_for_display(self):
+        payload = {
+            "sql": (
+                "SELECT t2.sy_hospital_name, SUM(t1.exe_income) AS exe_income_sum "
+                "FROM soyoung_dw.dm_opt_qy_user_execution_record_all_d t1 "
+                "JOIN soyoung_dw.dim_qy_tenant_info_all_d t2 ON t1.tenant_id = t2.tenant_id "
+                "WHERE t1.dp = DATE_SUB(CURRENT_DATE(), 1) AND t2.dp = DATE_SUB(CURRENT_DATE(), 1) "
+                "AND t1.is_valid = 1 AND t2.area_name LIKE '%华北%' "
+                "GROUP BY t2.sy_hospital_name ORDER BY exe_income_sum DESC LIMIT 5"
+            ),
+            "used_tables": [],
+            "used_fields": [],
+        }
+        client = FakeSqlClient(payload)
+        gen = LLMSqlGenerator(enabled=True, client=client)
+
+        result = gen.generate(cot_steps=_cot_steps(), schema_graph=_execution_schema_graph())
+
+        assert result.generated is True
+        assert "\nFROM soyoung_dw.dm_opt_qy_user_execution_record_all_d t1" in result.sql
+        assert "\nJOIN soyoung_dw.dim_qy_tenant_info_all_d t2" in result.sql
+        assert "\nWHERE t1.dp = DATE_SUB(CURRENT_DATE(), 1)" in result.sql
+        assert "\n  AND t2.area_name LIKE '%华北%'" in result.sql
+        assert "\nGROUP BY t2.sy_hospital_name" in result.sql
+        assert "\nORDER BY exe_income_sum DESC" in result.sql
+        assert result.sql.endswith(";")
+
     def test_sql_prompt_keeps_database_as_execution_routing_metadata(self):
         client = FakeSqlClient(GOOD_SQL_PAYLOAD)
         gen = LLMSqlGenerator(enabled=True, client=client)
@@ -578,11 +668,8 @@ class TestLLMSqlGenerator:
             cot_steps=cot_steps,
             schema_graph=_execution_schema_graph(),
             question="最近30天上海奇迹童颜核销收入 TOP5门店",
-            semantic_contract=SemanticContract(
-                metrics=["execution_income"],
-                dimensions=["sy_hospital_name"],
-                filters=["city_name LIKE '%上海%'", "standard_name REGEXP '奇迹童颜'"],
-                time_range="last_30d",
+            semantic_contract=SemanticContractBuilder().build(
+                "最近30天上海奇迹童颜核销收入 TOP5门店"
             ),
         )
 
@@ -593,6 +680,10 @@ class TestLLMSqlGenerator:
         assert "- top_n: 5" in user_prompt
         assert "city_name LIKE '%上海%'" in user_prompt
         assert "standard_name REGEXP '奇迹童颜'" in user_prompt
+        assert "structured_time_constraints" in user_prompt
+        assert "structured_dimension_requirements" in user_prompt
+        assert "structured_predicates" in user_prompt
+        assert "structured_output" in user_prompt
 
     def test_handles_client_exception(self):
         client = FakeSqlClient(error=RuntimeError("qwen offline"))

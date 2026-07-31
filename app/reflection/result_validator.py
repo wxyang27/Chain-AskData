@@ -43,6 +43,14 @@ class ResultValidator:
         query_plan: QueryPlan,
         execution_result: SqlExecutionResult,
     ) -> ResultValidationResult:
+        if execution_result.status == "blocked":
+            return ResultValidationResult(
+                passed=False,
+                status="blocked",
+                errors=[execution_result.error or "execution_blocked_by_safety_gate"],
+                warnings=["result_validation_skipped: safety gate blocked execution"],
+            )
+
         if not execution_result.enabled or execution_result.status == "skipped":
             return ResultValidationResult(
                 passed=True,

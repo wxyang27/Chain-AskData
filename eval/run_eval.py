@@ -182,6 +182,109 @@ def _check_any_of(sql: str, any_of_groups: list[list[str]]) -> bool:
     return False
 
 
+def _infer_layer(check_name: str) -> str:
+    """Map a concrete assertion to the semantic evaluation layer it protects."""
+    if check_name == "intent":
+        return "routing"
+    if check_name.startswith("contract:") or check_name == "metrics":
+        return "semantic_contract"
+    if check_name.startswith("gate:") or check_name == "no_sql_generated":
+        return "gate"
+    if check_name.startswith("explain_") or check_name.startswith("boundary_"):
+        return "answer"
+    return "sql"
+
+
+def _contract_scalar_equal(key: str, actual: object, expected: object) -> bool:
+    if key in {"start_expr", "end_expr", "raw_expression"}:
+        return _normalize_sql_pattern(str(actual)) == _normalize_sql_pattern(str(expected))
+    return _normalize(str(actual)) == _normalize(str(expected))
+
+
+def _contract_item_matches(actual: dict, expected: dict) -> bool:
+    """Return whether one actual structured requirement contains the expected values."""
+    for key, expected_value in expected.items():
+        actual_value = actual.get(key)
+        if isinstance(expected_value, list):
+            actual_items = {_normalize(str(item)) for item in (actual_value or [])}
+            expected_items = {_normalize(str(item)) for item in expected_value}
+            if not expected_items.issubset(actual_items):
+                return False
+        elif not _contract_scalar_equal(key, actual_value, expected_value):
+            return False
+    return True
+
+
+def _evaluate_contract(expected: dict, actual: dict) -> list[tuple[str, bool, str]]:
+    """Compare a gold semantic contract with the contract emitted by the pipeline."""
+    checks: list[tuple[str, bool, str]] = []
+    scalar_keys = (
+        "intent", "domain", "time_range", "template_id", "grain", "calculation",
+    )
+    list_keys = ("metrics", "dimensions", "filters", "required_fields")
+    structured_keys = (
+        "time_constraints", "dimension_requirements", "predicates",
+    )
+
+    for key in scalar_keys:
+        if key not in expected:
+            continue
+        passed = _contract_scalar_equal(key, actual.get(key, ""), expected[key])
+        checks.append((
+            f"contract:{key}",
+            passed,
+            f"expected={expected[key]} actual={actual.get(key, '')}",
+        ))
+
+    for key in list_keys:
+        if key not in expected:
+            continue
+        expected_values = {_normalize(str(item)) for item in expected.get(key, [])}
+        actual_values = {_normalize(str(item)) for item in actual.get(key, [])}
+        allow_extra = bool(expected.get(f"allow_extra_{key}", False))
+        passed = expected_values.issubset(actual_values)
+        if not allow_extra:
+            passed = passed and expected_values == actual_values
+        missing = sorted(expected_values - actual_values)
+        extra = sorted(actual_values - expected_values)
+        checks.append((
+            f"contract:{key}",
+            passed,
+            f"missing={missing} extra={extra}",
+        ))
+
+    for key in structured_keys:
+        if key not in expected:
+            continue
+        expected_items = expected.get(key, [])
+        actual_items = actual.get(key, [])
+        unmatched = [
+            item for item in expected_items
+            if not any(_contract_item_matches(candidate, item) for candidate in actual_items)
+        ]
+        allow_extra = bool(expected.get(f"allow_extra_{key}", False))
+        passed = not unmatched
+        if not allow_extra:
+            passed = passed and len(actual_items) == len(expected_items)
+        checks.append((
+            f"contract:{key}",
+            passed,
+            f"unmatched={unmatched} expected_count={len(expected_items)} actual_count={len(actual_items)}",
+        ))
+
+    if "output" in expected:
+        expected_output = expected.get("output", {})
+        actual_output = actual.get("output", {})
+        passed = _contract_item_matches(actual_output, expected_output)
+        checks.append((
+            "contract:output",
+            passed,
+            f"expected={expected_output} actual={actual_output}",
+        ))
+
+    return checks
+
+
 # ---------------------------------------------------------------------------
 # Critical rule checking (CR001-CR007)
 # ---------------------------------------------------------------------------
@@ -352,16 +455,31 @@ def evaluate_case(case: dict, response: dict) -> dict:
     effective_sql = llm_sql if sql_source == "llm" and llm_sql else (sql or template_sql)
     checks: list[dict] = []
 
-    def _add(name: str, passed: bool, detail: str = ""):
-        checks.append({"check": name, "passed": passed, "detail": detail})
+    def _add(name: str, passed: bool, detail: str = "", layer: str = ""):
+        checks.append({
+            "check": name,
+            "layer": layer or _infer_layer(name),
+            "passed": passed,
+            "detail": detail,
+        })
 
     # --- 1. Intent ---
     expected_intent = expected.get("expected_intent", "")
     intent_ok = intent_actual == expected_intent
     _add("intent", intent_ok, f"expected={expected_intent} actual={intent_actual}")
 
+    # --- 2. Structured semantic contract ---
+    expected_contract = expected.get("expected_contract", {})
+    actual_contract = plan.get("semantic_contract", {}) or {}
+    for check_name, passed, detail in _evaluate_contract(
+        expected_contract, actual_contract,
+    ):
+        _add(check_name, passed, detail)
+
     # --- For non-nl2sql intents, skip SQL-structure checks but verify content ---
-    if expected_intent in ("schema_explain", "caliber_explain", "unknown"):
+    if expected_intent in (
+        "schema_explain", "caliber_explain", "diagnosis", "unsupported", "unknown",
+    ):
         # Explain/unknown responses should not generate SQL.
         sql_generated = bool(effective_sql.strip())
         _add("no_sql_generated", not sql_generated,
@@ -411,11 +529,32 @@ def evaluate_case(case: dict, response: dict) -> dict:
                     + (f"; missing={missing_caliber_terms}" if not content_ok else ""),
                 )
 
+        reject_terms = expected.get("expected_reject_reason_terms", [])
+        if reject_terms:
+            reject_text = " ".join([
+                str(actual_contract.get("reject_reason", "")),
+                " ".join(plan.get("risk_flags", []) or []),
+                " ".join(caliber_notes),
+            ])
+            missing_reject_terms = [
+                term for term in reject_terms
+                if not _contains_any(reject_text, term)
+            ]
+            _add(
+                "boundary_reason",
+                not missing_reject_terms,
+                (
+                    f"missing={missing_reject_terms}"
+                    if missing_reject_terms
+                    else f"matched {len(reject_terms)} boundary terms"
+                ),
+            )
+
         overall = all(c["passed"] for c in checks)
         return _build_result(case, response, checks, overall, sql_source, effective_sql,
                              critical_failures=[], applicable_rules=[])
 
-    # --- 2. Metrics ---
+    # --- 3. Metrics ---
     expected_metrics = expected.get("expected_metrics", [])
     actual_metrics_raw = plan.get("metrics", [])
     actual_metric_canonicals = {m.get("canonical", "") for m in actual_metrics_raw}
@@ -424,7 +563,7 @@ def evaluate_case(case: dict, response: dict) -> dict:
     _add("metrics", metrics_ok,
          f"missing={metrics_missing}" if metrics_missing else f"matched {len(expected_metrics)} metrics")
 
-    # --- 3. Tables ---
+    # --- 4. Tables ---
     expected_tables = expected.get("expected_tables", [])
     actual_tables_raw = plan.get("source_tables", []) or []
     # Also scan SQL for table names
@@ -434,7 +573,7 @@ def evaluate_case(case: dict, response: dict) -> dict:
     _add("tables", tables_ok,
          f"missing={tables_missing}" if tables_missing else f"matched {len(expected_tables)} tables")
 
-    # --- 4. Fields ---
+    # --- 5. Fields ---
     expected_fields = expected.get("expected_fields", [])
     retrieved_fields = plan.get("retrieved_field_names", []) or []
     llm_fields = response.get("llm_sql_detail", {}).get("used_fields", []) or []
@@ -444,51 +583,60 @@ def evaluate_case(case: dict, response: dict) -> dict:
     _add("fields", fields_ok,
          f"missing={fields_missing}" if fields_missing else f"matched {len(expected_fields)} fields")
 
-    # --- 5. Filters (check if key filter fragments appear in SQL) ---
+    # --- 6. Filters (check if key filter fragments appear in SQL) ---
     expected_filters = expected.get("expected_filters", [])
     filters_missing = [f for f in expected_filters if not _filter_matches(effective_sql, f)]
     filters_ok = len(filters_missing) == 0
     _add("filters", filters_ok,
          f"missing={filters_missing}" if filters_missing else f"matched {len(expected_filters)} filters")
 
-    # --- 6. must_contain ---
+    # --- 7. must_contain ---
     must_contain = expected.get("expected_sql_must_contain", [])
     must_missing = [p for p in must_contain if not _contains_any(effective_sql, p)]
     must_ok = len(must_missing) == 0
     _add("must_contain", must_ok,
          f"missing={must_missing}" if must_missing else f"all {len(must_contain)} patterns present")
 
-    # --- 7. any_of ---
+    # --- 8. any_of ---
     any_of = expected.get("expected_sql_any_of", [])
     any_of_ok = _check_any_of(effective_sql, any_of)
     _add("any_of", any_of_ok,
          "passed" if any_of_ok else f"none of {len(any_of)} groups matched")
 
-    # --- 8. forbidden ---
+    # --- 9. forbidden ---
     forbidden = expected.get("forbidden_sql_patterns", [])
     forbidden_triggered = [p for p in forbidden if _contains_any(effective_sql, p)]
     forbidden_ok = len(forbidden_triggered) == 0
     _add("forbidden", forbidden_ok,
          f"triggered={forbidden_triggered}" if forbidden_triggered else "no forbidden patterns")
 
-    # --- 9. Caliber (heuristic: check if caliber_notes mention key terms from expected_caliber) ---
-    expected_caliber = expected.get("expected_caliber", {})
-    caliber_definition = expected_caliber.get("definition", "")
-    caliber_risks = expected_caliber.get("known_risks", [])
-    # Extract key terms from definition (field names, metric names)
-    caliber_key_terms = _extract_key_terms(caliber_definition)
-    caliber_text = " ".join(caliber_notes).lower()
-    matched_terms = [t for t in caliber_key_terms if t.lower() in caliber_text]
-    # Pass if at least 50% of key terms are mentioned, or if caliber_notes is non-empty and intent is nl2sql
-    caliber_ratio = len(matched_terms) / max(len(caliber_key_terms), 1)
-    caliber_ok = caliber_ratio >= 0.4 or (len(caliber_notes) > 0 and len(caliber_key_terms) <= 2)
-    caliber_detail = f"matched {len(matched_terms)}/{len(caliber_key_terms)} key terms ({caliber_ratio:.0%})"
-    if expected.get("caliber_check_mode") == "soft" and expected.get("expected_intent") == "nl2sql":
-        _add("caliber_soft", True, f"{caliber_detail}; soft check for nl2sql")
-    else:
-        _add("caliber", caliber_ok, caliber_detail)
+    # --- 10. Caliber (heuristic: check if caliber_notes mention key terms from expected_caliber) ---
+    expected_caliber = expected.get("expected_caliber")
+    if expected_caliber is not None:
+        caliber_definition = expected_caliber.get("definition", "")
+        # Extract key terms from definition (field names, metric names)
+        caliber_key_terms = _extract_key_terms(caliber_definition)
+        caliber_text = " ".join(caliber_notes).lower()
+        matched_terms = [t for t in caliber_key_terms if t.lower() in caliber_text]
+        # Pass if at least 40% of key terms are mentioned, or if short caliber
+        # expectations are backed by at least one governed note.
+        caliber_ratio = len(matched_terms) / max(len(caliber_key_terms), 1)
+        caliber_ok = caliber_ratio >= 0.4 or (
+            len(caliber_notes) > 0 and len(caliber_key_terms) <= 2
+        )
+        caliber_detail = (
+            f"matched {len(matched_terms)}/{len(caliber_key_terms)} "
+            f"key terms ({caliber_ratio:.0%})"
+        )
+        if (
+            expected.get("caliber_check_mode") == "soft"
+            and expected.get("expected_intent") == "nl2sql"
+        ):
+            _add("caliber_soft", True, f"{caliber_detail}; soft check for nl2sql")
+        else:
+            _add("caliber", caliber_ok, caliber_detail)
 
-    # --- 10. Critical rules (CR001-CR007) ---
+    # --- 11. Critical rules (CR001-CR007) ---
     applicable_rules = _detect_critical_rules(case, effective_sql)
     critical_failures: list[str] = []
     for rule_id in applicable_rules:
@@ -497,7 +645,33 @@ def evaluate_case(case: dict, response: dict) -> dict:
         if not cr_passed:
             critical_failures.append(rule_id)
 
-    # --- 11. sql_source / llm adoption checks ---
+    # --- 12. Final Gate and sql_source / LLM adoption checks ---
+    expected_gate = expected.get("expected_gate", {})
+    if "validation_passed" in expected_gate:
+        actual_validation = bool(response.get("validation", {}).get("passed", False))
+        expected_validation = bool(expected_gate["validation_passed"])
+        _add(
+            "gate:final_validation",
+            actual_validation == expected_validation,
+            f"expected={expected_validation} actual={actual_validation}",
+        )
+    if "sql_generated" in expected_gate:
+        actual_sql_generated = bool(effective_sql.strip())
+        expected_sql_generated = bool(expected_gate["sql_generated"])
+        _add(
+            "gate:sql_generated",
+            actual_sql_generated == expected_sql_generated,
+            f"expected={expected_sql_generated} actual={actual_sql_generated}",
+        )
+    forbidden_statuses = expected_gate.get("forbidden_execution_statuses", [])
+    if forbidden_statuses:
+        actual_status = response.get("execution_status", "")
+        _add(
+            "gate:execution_status",
+            actual_status not in forbidden_statuses,
+            f"forbidden={forbidden_statuses} actual={actual_status}",
+        )
+
     llm_enabled = plan.get("llm_enabled", False)
     llm_adopted = response.get("llm_sql_adopted", False)
     llm_validation = response.get("llm_sql_validation", {})
@@ -564,6 +738,7 @@ def _build_result(case: dict, response: dict, checks: list[dict],
         "question": case["question"],
         "category": case["category"],
         "difficulty": case["difficulty"],
+        "source_metric": case.get("source_metric", {}),
         "expected_intent": case.get("expected_intent", ""),
         "actual_intent": response.get("query_plan", {}).get("intent", ""),
         "sql_source": sql_source,
@@ -576,6 +751,11 @@ def _build_result(case: dict, response: dict, checks: list[dict],
         "applicable_critical_rules": applicable_rules or [],
         "attribution": attribution,
         "effective_sql": effective_sql[:500],
+        "actual_semantic_contract": response.get("query_plan", {}).get(
+            "semantic_contract", {},
+        ),
+        "final_validation": response.get("validation", {}),
+        "execution_status": response.get("execution_status", ""),
         "api_error": response.get("_error", ""),
         "evaluation_focus": case.get("evaluation_focus", []),
     }
@@ -588,6 +768,8 @@ def _attribute_failure(failed_checks: list[dict], focus: list[str]) -> str:
     names = {c["check"] for c in failed_checks}
     if "intent" in names:
         return "IntentRouter (routing/retrieval)"
+    if any(name.startswith("contract:") for name in names):
+        return "SemanticContractBuilder (semantic normalization)"
     if "metrics" in names:
         return "QueryPlanCoT (LLM planning)"
     if "tables" in names or "fields" in names:
@@ -596,6 +778,10 @@ def _attribute_failure(failed_checks: list[dict], focus: list[str]) -> str:
         return "SqlGenerator (template/LLM)"
     if "forbidden" in names:
         return "SqlSafetyGate (caliber confusion)"
+    if any(name.startswith("gate:") for name in names):
+        return "SqlSafetyGate (final execution boundary)"
+    if "boundary_reason" in names:
+        return "IntentRouter/AnswerComposer (capability boundary)"
     if "explain_evidence" in names:
         return "RetrievalContext/AnswerComposer (explain evidence)"
     if "explain_content" in names:
@@ -702,6 +888,17 @@ def run_eval(api_base: str, eval_set_path: Path, output_path: Path,
             attr = r.get("attribution", "unknown")
             attributions[attr] = attributions.get(attr, 0) + 1
 
+    # One case can contribute assertions to several semantic layers.
+    by_layer: dict[str, dict] = {}
+    for result in results:
+        for check in result.get("checks", []):
+            layer = check.get("layer") or _infer_layer(check.get("check", ""))
+            if layer not in by_layer:
+                by_layer[layer] = {"total": 0, "pass": 0}
+            by_layer[layer]["total"] += 1
+            if check.get("passed"):
+                by_layer[layer]["pass"] += 1
+
     # Critical rule stats
     cr_total = 0
     cr_pass = 0
@@ -722,12 +919,23 @@ def run_eval(api_base: str, eval_set_path: Path, output_path: Path,
     gate_overall = quality_gates.get("overall", 80)
     gate_hard = quality_gates.get("hard", 75)
     gate_cr = quality_gates.get("critical_rule", 95)
+    gate_layers = quality_gates.get("layers", {})
 
     gates_passed = {
         "overall_80": pass_rate >= gate_overall,
         "hard_75": hard_pass_rate >= gate_hard,
         "critical_95": cr_pass_rate >= gate_cr,
     }
+    layer_gate_actuals: dict[str, float] = {}
+    for layer, threshold in gate_layers.items():
+        stats = by_layer.get(layer, {"pass": 0, "total": 0})
+        actual = (
+            stats["pass"] / stats["total"] * 100
+            if stats["total"]
+            else 0.0
+        )
+        layer_gate_actuals[layer] = round(actual, 1)
+        gates_passed[f"layer:{layer}"] = actual >= threshold
     all_gates_pass = all(gates_passed.values())
 
     summary = {
@@ -741,10 +949,30 @@ def run_eval(api_base: str, eval_set_path: Path, output_path: Path,
         "critical_rule_passed": cr_pass,
         "by_category": {k: f"{v['pass']}/{v['total']}" for k, v in by_category.items()},
         "by_difficulty": {k: f"{v['pass']}/{v['total']}" for k, v in by_difficulty.items()},
+        "by_layer": {
+            layer: {
+                "passed": stats["pass"],
+                "total": stats["total"],
+                "pass_rate": round(
+                    stats["pass"] / stats["total"] * 100, 1,
+                ) if stats["total"] else 0.0,
+            }
+            for layer, stats in by_layer.items()
+        },
         "failure_attributions": attributions,
         "quality_gates": {
-            "thresholds": {"overall": gate_overall, "hard": gate_hard, "critical_rule": gate_cr},
-            "actuals": {"overall": round(pass_rate, 1), "hard": round(hard_pass_rate, 1), "critical_rule": round(cr_pass_rate, 1)},
+            "thresholds": {
+                "overall": gate_overall,
+                "hard": gate_hard,
+                "critical_rule": gate_cr,
+                "layers": gate_layers,
+            },
+            "actuals": {
+                "overall": round(pass_rate, 1),
+                "hard": round(hard_pass_rate, 1),
+                "critical_rule": round(cr_pass_rate, 1),
+                "layers": layer_gate_actuals,
+            },
             "passed": gates_passed,
             "all_pass": all_gates_pass,
         },
@@ -785,6 +1013,11 @@ def run_eval(api_base: str, eval_set_path: Path, output_path: Path,
             stat = by_difficulty[diff]
             rate = stat["pass"] / stat["total"] * 100 if stat["total"] > 0 else 0
             print(f"    {diff:<22} {stat['pass']}/{stat['total']} ({rate:.0f}%)")
+    if by_layer:
+        print("\n  Layer detail:")
+        for layer, stat in by_layer.items():
+            rate = stat["pass"] / stat["total"] * 100 if stat["total"] else 0
+            print(f"    {layer:<22} {stat['pass']}/{stat['total']} ({rate:.0f}%)")
     if attributions:
         print(f"\n  失败归因:")
         for attr, count in sorted(attributions.items(), key=lambda x: -x[1]):

@@ -11,6 +11,7 @@ from typing import Any
 from app.llm.local_client import LocalLLMClient
 from app.models.query import QueryPlanCoT, SemanticContract
 from app.schema_graph.graph import SchemaGraph
+from app.sql.formatter import format_sql
 
 
 SQL_GENERATION_SYSTEM_PROMPT = """你是 MaxCompute SQL 生成助手。
@@ -194,6 +195,24 @@ class LLMSqlGenerator:
                 constraints.append(f"- dimensions: {semantic_contract.dimensions}")
             if semantic_contract.filters:
                 constraints.append(f"- filters: {semantic_contract.filters}")
+            if semantic_contract.time_constraints:
+                constraints.append(
+                    f"- structured_time_constraints: "
+                    f"{[item.model_dump() for item in semantic_contract.time_constraints]}"
+                )
+            if semantic_contract.dimension_requirements:
+                constraints.append(
+                    f"- structured_dimension_requirements: "
+                    f"{[item.model_dump() for item in semantic_contract.dimension_requirements]}"
+                )
+            if semantic_contract.predicates:
+                constraints.append(
+                    f"- structured_predicates: "
+                    f"{[item.model_dump() for item in semantic_contract.predicates]}"
+                )
+            constraints.append(
+                f"- structured_output: {semantic_contract.output.model_dump()}"
+            )
         if cot_steps:
             semantics = cot_steps[0].query_semantics
             if semantics:
@@ -218,7 +237,7 @@ class LLMSqlGenerator:
             return LLMSqlResult(error="empty_sql", raw_response=payload)
 
         return LLMSqlResult(
-            sql=sql,
+            sql=format_sql(sql),
             used_tables=self._as_string_list(payload.get("used_tables")),
             used_fields=self._as_string_list(payload.get("used_fields")),
             explanation=str(payload.get("explanation") or "")[:200],

@@ -70,6 +70,19 @@ class RetrievalContextTestCase(unittest.TestCase):
 
         self.assertIn("客单价存在核销口径与支付口径，请确认业务场景", context.risks)
 
+    def test_adds_semantic_metric_evidence_without_changing_raw_matches(self):
+        class Metric:
+            canonical = "execution_income"
+            display_name = "核销收入"
+            formula = "SUM(exe_income)"
+
+        context = self.builder.build("核销收入", [])
+
+        assert context.ensure_semantic_metric_evidence([Metric()]) == 1
+        assert context.metrics[0].metadata["canonical"] == "execution_income"
+        assert context.metrics[0].metadata["provenance"] == "semantic_contract"
+        assert context.raw_matches == []
+
 
 if __name__ == "__main__":
     unittest.main()

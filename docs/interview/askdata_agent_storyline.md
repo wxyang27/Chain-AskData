@@ -22,7 +22,7 @@
 
 所以我先把项目定位成业务驱动，而不是模型驱动。我们每周和业务部门开指标评审会，把核心指标、衍生指标、确认口径、数据源和 SQL 口径沉淀到[【经营管理中心】数据字典](https://soyoung.feishu.cn/sheets/WQRbsbh0QhEfuPt6onHcGcHbnGh)，同时整理[数据小课堂 · 连锁数仓表地图](https://soyoung.feishu.cn/docx/CoWrdfPYioN3ZxxSWKbcG4EGnKf)，补充易混淆字段和表关系。基于这些知识资产，我搭建了 AskData Agent：用户在 CLI、Web 或飞书里提问后，系统先做短期记忆补全和语义层解析，再通过混合检索召回指标和 schema，生成 QueryPlanCoT 和 SQL，经过 Safety Gate、执行、结果校验和修复回退后返回结果。
 
-目前项目已经跑通了从自然语言取数到 SQL 生成和飞书返回的端到端链路，并建立了评测体系。最近一次短期记忆 P0 评测 12 个 case、34 轮对话通过率 100%，P1 复杂追问 4 个 case、8 轮通过率 100%；LLM SQL 在 P0 前 10 条样本上的采纳率也从 60% 提升到 80%。近期又把 Reflection 从结果校验扩展成标准失败类型、语义重建、修复策略和 eval 回灌候选；飞书端也补了当前模式、SQL 折叠、趋势/对比可视化、反馈标签和 LLM SQL 未采纳原因的人话展示。最近一次真实飞书试用中发现短期记忆会把完整新问题误判为追问，我没有推翻框架，而是在 Memory Resolution 前补了独立问题边界识别，避免历史城市/大区过滤条件污染新问题。当前不足主要是还缺后训练、标准 MCP 路由协议、更完整的长期记忆和线上权限治理。
+目前项目已经跑通了从自然语言取数到 SQL 生成和飞书返回的端到端链路，并建立了评测体系。最近一次短期记忆 P0 评测 12 个 case、34 轮对话通过率 100%，P1 复杂追问 4 个 case、8 轮通过率 100%；LLM SQL 在 P0 前 10 条样本上的采纳率也从 60% 提升到 80%。近期又把 Reflection 从结果校验扩展成标准失败类型、语义重建、修复策略和 eval 回灌候选；飞书端也补了当前模式、SQL 折叠、趋势/对比可视化、反馈标签和 LLM SQL 未采纳原因的人话展示。真实试用中暴露过两类典型问题：一类是短期记忆把完整新问题误判为追问，另一类是“本周华北大区奇迹胶原核销收入门店top5”这类短语里，系统容易把“门店top5”误抽成门店名称过滤。我没有推翻框架，而是分别在 Memory Resolution 和 SemanticContract 层收紧槽位边界，让系统先判断问题是否已经独立完整，再判断“门店top5”到底是排行维度还是实体过滤。当前不足主要是还缺后训练、标准 MCP 路由协议、更完整的长期记忆和线上权限治理。
 
 ## 3. 面试展开版
 
@@ -56,7 +56,7 @@
    明确支付域和核销域的区别，人数和人次的区别，`tenant_id` 和门店维表的关系，`city_name`、`area_name`、`sy_hospital_name` 的字段归属。
 
 4. 评测集
-   把典型业务问题整理成 golden case，包括指标、维度、过滤、时间、SQL 关键约束和预期模板，用于评估准确率、采纳率、召回率和多轮记忆稳定性。
+   把典型业务问题整理成 golden case，包括指标、维度、过滤、时间、SQL 关键约束和预期模板，用于评估准确率、采纳率、召回率和多轮记忆稳定性。对容易出错的维度排行问题，我会同时断言路由、语义契约、SQL 形态和门禁结果，例如“华北 + 奇迹胶原 + 门店top5”必须被识别成 `ranking + sy_hospital_name + top_n=5`，不能出现门店名 `LIKE` 误过滤。
 
 面试时可以强调：
 
@@ -130,7 +130,7 @@ User Question
    )
    ```
 
-   再转成 `SemanticContract`，给下游 planner 和 SQL generator 传递硬约束。
+   再转成 `SemanticContract`，给下游 planner 和 SQL generator 传递硬约束。这里不是只记录“问了什么指标”，还会记录输出形态，例如 `aggregate / breakdown / ranking / comparison`。如果用户问“本周华北大区奇迹胶原核销收入各门店top5”，语义层会把“华北大区”放到大区过滤，把“奇迹胶原”放到品项过滤，把“各门店top5”放到门店维度排行和 `top_n=5`，下游模板选择才会稳定落到门店 TopN 模板。
 
 3. Hybrid Schema RAG
    Keyword 保证字段和指标精确命中，BM25 负责词法召回，Vector 负责语义召回，RRF 融合多路排名，rerank 做最终排序。最后通过 closure 补齐 `dp`、`is_valid`、`tenant_id`、`pay_date` 等低语义但 SQL 必需字段。
@@ -142,7 +142,7 @@ User Question
    使用推理模型或规则 fallback 生成可审计计划，不暴露隐藏思考链，而是输出四元组：`database`、`processing_objects`、`operation_instructions`、`output_target`。
 
 6. Coder Model SQL Generation
-   Coder 模型只负责根据 QueryPlanCoT 和 SchemaGraph 生成 MaxCompute SQL，不决定数据库连接、不绕过执行层。标准问题优先模板 SQL，复杂组合问题允许 LLM SQL 参与。
+   Coder 模型只负责根据 QueryPlanCoT 和 SchemaGraph 生成 MaxCompute SQL，不决定数据库连接、不绕过执行层。标准问题优先模板 SQL，复杂组合问题允许 LLM SQL 参与。为了让业务和面试演示时更容易复盘，LLM 返回的一行 SQL 会在后端统一格式化，和模板 SQL 一样按 `FROM / JOIN / WHERE / GROUP BY / ORDER BY / LIMIT` 换行展示。
 
 7. Safety Gate
    检查只读、表字段合法性、`dp` 分区、核销域 `is_valid=1`、支付域 `is_paydate_cash=0`、业务日期、TopN、MaxCompute 函数兼容性，以及城市、品项、大区、门店过滤是否保留。
@@ -169,14 +169,14 @@ User Question
 **Situation：** 飞书试用时，用户回复里问“昨天奇迹胶原核销收入”，这其实已经是完整问题，但系统误继承上一轮“华北大区”，展示成“昨天华北大区核销收入”。
 **Task：** 需要保留“那上海呢 / top3 / 本月”这类追问能力，同时避免完整新问题被历史上下文污染。
 **Action：** 我没有关闭 memory，而是在追问补全前增加独立问题判别：当前问题如果已具备“时间 + 指标 + 明确业务范围/分组范围”，就按 standalone question 处理，不进入继承。明确业务范围包括品项、城市、大区、门店、渠道、整体，也包括“各门店/各城市/各品项”和 TOPN 排名范围。
-**Result：** 新增回归 case：上一轮“本周华北大区核销收入”，当前问“昨天奇迹胶原核销收入”，系统不使用 memory，resolved question 保持原问题；同时原有追问测试仍通过。这次体现的是框架内迭代：主链路不变，只收紧 Memory Resolution 的继承边界。
+**Result：** 回归场景覆盖到上一轮“本周华北大区核销收入”，当前问“昨天奇迹胶原核销收入”时，系统不使用 memory，resolved question 保持原问题；同时原有追问测试仍通过。这次体现的是框架内迭代：主链路不变，只收紧 Memory Resolution 的继承边界。
 
 **STAR 2：语义层**
 
 **Situation：** 通用模型能理解自然语言，但问数场景必须把“支付金额、支付收入、收款、流水”稳定映射到同一个字段，把“华北大区、华北地区、华北战区”稳定映射到 `area_name`。
-**Task：** 需要让补全后的语义约束稳定进入 SQL，而不是只停留在自然语言层。
-**Action：** 我在现有 `semantic_contract.py` 中引入轻量 `SemanticState`，将问题归一为 `domain / metrics / dimensions / filters / time_range / top_n / grain / calculation`，再生成 `SemanticContract`，传给 planner 和 SQL generator。
-**Result：** 当前已支持核销、支付、待核销、渠道、新老客、品项、城市、大区、TopN、本周、本月等高频语义，并能让大区、门店、城市、品项等约束进入 SQL。
+**Task：** 需要让补全后的语义约束稳定进入 SQL，而不是只停留在自然语言层；尤其要区分“维度排行”和“实体过滤”，否则 SQL 可能看起来能执行，但业务含义已经偏了。
+**Action：** 我在现有 `semantic_contract.py` 中引入轻量 `SemanticState`，将问题归一为 `domain / metrics / dimensions / filters / time_range / top_n / grain / calculation / output.shape`，再生成 `SemanticContract`，传给 planner 和 SQL generator。真实调试中有一个很典型的 case：“本周华北地区奇迹胶原核销收入门店top5”。旧链路因为 `top5` 紧贴中文，没有稳定识别 TopN，后续就把“本周华北地区奇迹胶原核销收入门”误抽成了门店名过滤。我先定位它不是 SQL 方言问题，而是上游语义槽位错了；然后把 TopN 识别从英文词边界里解放出来，同时让排行语义优先阻断门店名称抽取。模板选择也不再只看“核销收入”，而是看 `output.shape=ranking` 和 breakdown 维度，强制进入带 `GROUP BY + ORDER BY + LIMIT` 的门店排行模板。
+**Result：** 现在“门店top5”和“各门店top5”都会输出 `store_income_top10_30d + sy_hospital_name breakdown + top_n=5`，同时保留 `area_name LIKE '%华北%'` 和 `standard_name REGEXP '奇迹胶原'`。这个 case 被沉淀进分层语义评测：不仅检查 SQL 有 `GROUP BY / ORDER BY / LIMIT 5`，还检查 Contract 里 `sy_hospital_name` 是 breakdown，不允许出现 `sy_hospital_name LIKE` 误过滤。当前语义层已支持核销、支付、待核销、升单、服务点、订单数、人数、人次、渠道、新老客、品项、城市、大区、TopN、本周、本月等高频语义。
 
 **STAR 3：LLM SQL 受控采纳**
 
@@ -228,7 +228,7 @@ User Question
    先规划，再执行，再校验和修复，不让大模型直接裸写 SQL。
 
 3. 语义层可解释
-   将用户口语映射为标准 `SemanticState`，让“支付金额”“收款”“流水”归一到支付 GMV，让“大区/地区/战区”归一到 `area_name`。
+   将用户口语映射为标准 `SemanticState`，让“支付金额”“收款”“流水”归一到支付 GMV，让“大区/地区/战区”归一到 `area_name`，并把“门店top5 / 品项前10 / 城市排名前5”稳定识别为维度排行。
 
 4. Schema RAG 更适合 Text2SQL
    不是只做向量检索，而是 Keyword、BM25、Vector、RRF、rerank 和 closure 组合，兼顾召回率和字段精确性。
@@ -237,7 +237,7 @@ User Question
    用 `FollowUpDelta` 解释多轮追问，CLI 可以看到 delta，eval 可以检查 resolved question、继承轮次和 SQL 约束。
 
 6. LLM SQL 受控采纳
-   LLM 可以生成候选 SQL，但必须通过 Safety Gate、执行和结果校验，失败后有 repair/fallback。
+   LLM 可以生成候选 SQL，但必须通过 Safety Gate、执行和结果校验，失败后有 repair/fallback；展示上也统一格式化 SQL，保证业务同事和工程同学都能看懂最终采用的查询。
 
 7. 可落地到业务入口
    已接入飞书 CatData 机器人，支持状态展示、SQL 折叠、排名/趋势/对比可视化和反馈标签，符合业务同事真实工作场景。
@@ -313,7 +313,7 @@ User Question
 ## 8. 未来路线图
 
 1. 第一阶段：语义层补全
-   补更多指标语义簇，例如核销服务点、待核销服务点、支付人数、趋势、占比、对比；同时建立指标字典定期 review 机制，不知道的口径不强答，必要时返回澄清或升级人工确认。
+   在已有核销、支付、待核销、服务点、订单数和 TopN 语义簇基础上，继续补趋势、占比、复杂对比和诊断归因；同时建立指标字典定期 review 机制，不知道的口径不强答，必要时返回澄清或升级人工确认。
 
 2. 第二阶段：长短期记忆
    在 3 轮短期记忆基础上增加摘要压缩和长期用户偏好，让系统能记住不同业务同事常看的指标、门店、部门和输出习惯。
@@ -341,7 +341,7 @@ User Question
 
 ### 为什么要做语义层？
 
-因为用户不会按字段名提问，而是用业务口语。语义层的作用是把“用户怎么说”归一成“系统怎么查”。比如“支付金额、支付收入、收款、流水”都归一到 `payment_gmv`，“华北大区、华北地区、华北战区”归一到 `area_name`。没有语义层，模型换个问法就可能理解偏；有语义层后，下游 SQL 生成拿到的是稳定的 `metrics / dimensions / filters / time_range`。
+因为用户不会按字段名提问，而是用业务口语。语义层的作用是把“用户怎么说”归一成“系统怎么查”。比如“支付金额、支付收入、收款、流水”都归一到 `payment_gmv`，“华北大区、华北地区、华北战区”归一到 `area_name`。更重要的是它会区分角色：`华北地区` 是过滤条件，`奇迹胶原` 是品项过滤，`门店top5` 是门店维度排行。没有语义层，模型换个问法就可能理解偏；有语义层后，下游 SQL 生成拿到的是稳定的 `metrics / dimensions / filters / time_range / output.shape / top_n`。
 
 ### 语义层和短期记忆有什么区别？
 
@@ -367,6 +367,10 @@ Text2SQL 的 schema 检索要求比普通文档 RAG 更高。关键词检索适�
 
 我没有只凭主观感觉改 prompt，而是用同一批 P0 样本做前后对比。最近一次只改推理模型和 SQL 生成模型提示词后，在 P0 前 10 条样本上，LLM SQL 生成保持 10/10，采纳从 6/10 提升到 8/10，采纳率从 60% 提升到 80%。同时保留失败归因，发现剩余问题主要是 `ORDER BY` 缺 `LIMIT` 和占比除法没有被 Safety Gate 认可，下一步应继续补安全规则和修复策略。
 
+### 怎么证明语义层不是单点补丁？
+
+我会看它是否能通过一组同类问题，而不是只修一条 SQL。比如“本周华北地区奇迹胶原核销收入门店top5”暴露的问题，本质是“自然语言短语 -> 结构化槽位”的边界：时间、区域、品项、指标、维度、TopN 混在一起。修复后我把它扩展为维度排行评测，检查 Contract 必须是 `ranking + sy_hospital_name + top_n=5`，SQL 必须有 `GROUP BY / ORDER BY / LIMIT`，同时禁止 `sy_hospital_name LIKE`。这样后续“品项top10”“城市排名前5”“各门店top3”也能被同一套语义契约保护。
+
 ### 短期记忆怎么证明有效？
 
 我做了专门的 memory follow-up eval，不只看单轮 SQL。评测会检查补全问题、是否使用记忆、继承轮次、模板路由和 SQL 关键约束。当前 P0 有 12 个 case、34 轮，P1 有 4 个 case、8 轮，最近一次本地验证 resolved、memory、selected、SQL constraints 都是 100%。
@@ -379,12 +383,12 @@ Text2SQL 的 schema 检索要求比普通文档 RAG 更高。关键词检索适�
 
 ### 当前项目最大的不足是什么？
 
-我认为主要有三个：第一，语义层还不完整，非收入类指标如核销服务点、待核销服务点还需要继续补；第二，还没有标准 MCP Server，只是轻量能力边界和数据库路由；第三，还没有后训练，真实问答、修复轨迹和同事反馈虽然已经能进入 eval 回灌候选，但还需要继续沉淀成高质量训练数据。
+我认为主要有三个：第一，语义层还不是完整指标词典，虽然已经覆盖核销、支付、待核销、升单、服务点、订单数、人数、人次和 TopN，但趋势、占比、复杂对比、诊断归因还需要继续沉淀；第二，还没有标准 MCP Server，只是轻量能力边界和数据库路由；第三，还没有后训练，真实问答、修复轨迹和同事反馈虽然已经能进入 eval 回灌候选，但还需要继续沉淀成高质量训练数据。
 
 ### 如果继续做，你优先做什么？
 
-我会优先做三件事：第一，补齐语义层和长短期记忆，尤其是服务点、趋势、占比、对比这类语义簇；第二，继续扩展 Reflection，把更多执行失败、结果校验失败和用户反馈沉淀成修复规则、评测集和后训练候选；第三，落地权限管理和身份识别，让不同部门、不同角色获得差异化回答，并支持飞书卡片输出明细表链接。
+我会优先做三件事：第一，继续补齐语义层和长短期记忆，尤其是趋势、占比、复杂对比、诊断归因这类更接近经营分析的问题；第二，继续扩展 Reflection，把更多执行失败、结果校验失败和用户反馈沉淀成修复规则、评测集和后训练候选；第三，落地权限管理和身份识别，让不同部门、不同角色获得差异化回答，并支持飞书卡片输出明细表链接。
 
 ## 10. 简历表述
 
-数据智能部-数据架构组 AskData Agent 项目：面向经管中心战略咨询、商业分析、经营分析等 20-50 名业务用户的自然语言取数场景，基于连锁业务指标字典、数仓表地图和历史 SQL 构建 Agentic Text2SQL Workflow。项目采用 Plan-and-Execute + Reflection 范式，实现用户意图识别、短期记忆 FollowUpDelta、语义层 SemanticState、Hybrid Schema RAG、SchemaGraph、QueryPlanCoT、模板 SQL + LLM SQL 受控采纳、SQL Safety Gate、MaxCompute 只读执行、Result Validation、FailureTaxonomy、Semantic Rebuild、Repair/Fallback 和 eval backfill 闭环，并接入飞书 CatData 机器人作为业务入口，支持状态展示、SQL 折叠、排名/趋势/对比图表和反馈标签。项目重点解决跨部门指标口径不一致、基础取数响应慢、数仓知识复用难等问题；通过 Keyword/BM25/Vector/RRF/rerank 提升 schema 召回，通过能力边界和数据库路由降低 SQL 风险，通过 golden eval、schema recall、LLM SQL 采纳率、memory follow-up eval 和 reflection backfill 持续评估效果。近期短期记忆 P0 评测 12 个 case、34 轮通过率 100%，P1 复杂追问 4 个 case、8 轮通过率 100%，LLM SQL 采纳率从 60% 提升到 80%。
+数据智能部-数据架构组 AskData Agent 项目：面向经管中心战略咨询、商业分析、经营分析等 20-50 名业务用户的自然语言取数场景，基于连锁业务指标字典、数仓表地图和历史 SQL 构建 Agentic Text2SQL Workflow。项目采用 Plan-and-Execute + Reflection 范式，实现用户意图识别、短期记忆 FollowUpDelta、语义层 SemanticState/SemanticContract、Hybrid Schema RAG、SchemaGraph、QueryPlanCoT、模板 SQL + LLM SQL 受控采纳、SQL Safety Gate、MaxCompute 只读执行、Result Validation、FailureTaxonomy、Semantic Rebuild、Repair/Fallback 和 eval backfill 闭环，并接入飞书 CatData 机器人作为业务入口，支持状态展示、SQL 折叠、排名/趋势/对比图表和反馈标签。项目重点解决跨部门指标口径不一致、基础取数响应慢、数仓知识复用难等问题；通过 Keyword/BM25/Vector/RRF/rerank 提升 schema 召回，通过维度排行语义契约和模板路由降低漏分组、漏 TopN、误过滤风险，通过能力边界和数据库路由降低 SQL 风险，通过 golden eval、schema recall、分层语义 eval、LLM SQL 采纳率、memory follow-up eval 和 reflection backfill 持续评估效果。近期短期记忆 P0 评测 12 个 case、34 轮通过率 100%，P1 复杂追问 4 个 case、8 轮通过率 100%，LLM SQL 采纳率从 60% 提升到 80%。

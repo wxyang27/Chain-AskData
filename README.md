@@ -50,7 +50,8 @@ Chain-AskData 是一个面向新氧连锁医美经营分析场景的 **Agentic T
 - 让业务同事用自然语言描述问题，系统自动识别指标、维度、时间范围和过滤条件
 - 支持同一会话内的短追问补全，让“那上海呢”“top3”“本月呢”“支付金额呢”可以继承最近问题的指标、维度、过滤和时间范围
 - 在短期记忆前增加独立问题边界识别，避免“昨天奇迹胶原核销收入”这类完整新问题被错误继承上一轮城市或大区条件
-- 引入轻量语义层，将口语表达映射为 `domain / metrics / dimensions / filters / time_range / top_n / grain` 等结构化状态
+- 引入轻量语义层，将口语表达映射为 `domain / metrics / dimensions / filters / time_range / top_n / grain / output.shape` 等结构化状态，并区分维度排行、实体过滤、整体汇总、拆分对比等查询形态
+- 用结构化意图路由区分问数、字段解释、口径解释、诊断边界和超范围问题，让可执行链路与非执行解释链路分开治理
 - 通过指标字典、schema 索引和样例 SQL 降低字段幻觉与口径混淆
 - 用 Keyword、BM25、Vector、RRF、Rerank 和闭包补齐组合召回表、字段、指标和关系证据
 - 用 Thinking / Coder 模型分工，把业务规划和 SQL 生成拆开治理
@@ -70,8 +71,24 @@ Chain-AskData 是一个面向新氧连锁医美经营分析场景的 **Agentic T
 - 输出 QueryPlan、SQL、口径说明、校验结果、执行结果和 Pipeline Trace
 - 支持模板 SQL 与 LLM SQL 双路径
 - 支持语义层归一：将“支付金额 / 支付收入 / 收款 / 流水”归一到 `payment_gmv`，将“华北大区 / 华东地区 / 战区”归一到 `area_name`
+- 支持维度排行语义：将“门店top5 / 各门店TOP10 / 品项前10 / 城市排名前5”解析为 `output.shape=ranking`、标准维度字段和 `top_n`，避免把“门店top5”误识别为门店名称过滤
 - 支持短期记忆 delta：把追问解释为 `set_metrics`、`set_time_range`、`remove_dimensions`、`preserve` 等结构化动作，而不是简单拼接字符串
 - 支持完整问题优先独立解析：当问题已具备“时间 + 指标 + 明确业务范围/分组范围”时，不进入追问继承，降低上下文污染
+
+### 3.1.1 意图与能力边界
+
+当前主链路不是把所有输入都强行转 SQL，而是先判断问题应该进入哪个工作流：
+
+```text
+nl2sql            自然语言问数，生成 SQL 并进入 Safety Gate / Execution / Result Validation
+schema_explain    字段/表解释，例如“门店名称用哪个字段”
+caliber_explain   指标口径解释，例如“核销收入和支付GMV有什么区别”
+diagnosis         诊断/归因边界，识别但当前不直接生成 SQL
+unsupported       超出连锁经管问数范围的问题
+unknown           证据不足，等待澄清或拒绝
+```
+
+这样做的原因是：问数场景需要可执行 SQL，而字段解释和口径解释更需要从指标字典、schema 资产中组织说明；诊断、归因、预测虽然可以识别，但在当前版本不直接冒充分析结论。可执行能力主要集中在 `nl2sql`，非执行能力用于降低误触发和错误承诺。
 
 ### 3.2 Hybrid Schema RAG
 
@@ -113,6 +130,7 @@ Chain-AskData 是一个面向新氧连锁医美经营分析场景的 **Agentic T
 - 支付发生类问题使用 `pay_date` 和 `is_paydate_cash`
 - 点名城市、品项、门店时必须保留对应字段和过滤条件
 - TOP 类问题必须包含 `ORDER BY + LIMIT`
+- 排行类 Contract 会强约束模板选择：只要 `output.shape=ranking` 且存在标准维度，就优先生成带 `GROUP BY`、指标降序排序和 `LIMIT top_n` 的参数化 SQL；命名大区、城市、品项仍作为过滤条件进入 `WHERE`
 - 点名城市、品项等文本筛选时使用 `REGEXP` 或 `LIKE`，避免标准名称带后缀时精确等值无法命中
 - 禁止非 MaxCompute 语法函数
 
@@ -264,7 +282,7 @@ app/
   schema_retrieval/     在线检索层：召回字段/表/关系，组织 SchemaGraph 输入
   schema_graph/         Schema 图层：构建表字段关系图，做依赖字段闭包补全
   sql_generation/       SQL 生成层：模板 SQL + LLM SQL
-  sql/                  SQL 治理层：validator、safety gate、static repairer
+  sql/                  SQL 治理层：validator、safety gate、static repairer、SQL formatter
   execution/            SQL 执行层：disabled/mock/sqlite/maxcompute 执行路由
   reflection/           Reflection 层：结果校验、失败归因、修复/回退、eval 回灌、用户反馈事件
   api/                  API 层：FastAPI 路由，核心入口 /api/query
@@ -383,7 +401,7 @@ AskData> 支付金额呢
 AskData> 不要门店了，看整体
 ```
 
-终端会输出原始问题、补全后的问题、是否使用记忆、窗口大小、继承轮次、`delta`、`template_id`、`sql_source` 和最终 SQL。`delta` 用于解释本轮追问的结构化动作，例如：
+终端会输出原始问题、补全后的问题、是否使用记忆、窗口大小、继承轮次、`delta`、`template_id`、`sql_source` 和最终 SQL。模板 SQL 和 LLM SQL 都会在展示前按 `SELECT / FROM / JOIN / WHERE / AND / GROUP BY / ORDER BY / LIMIT` 等关键字做轻量换行，便于在 CLI、Web 和飞书卡片中复盘。`delta` 用于解释本轮追问的结构化动作，例如：
 
 ```text
 operations: ["domain_switch_to_payment"]
@@ -391,7 +409,7 @@ set_metrics: ["payment_gmv"]
 preserve: ["time_range", "city", "item", "dimensions", "top_n"]
 ```
 
-开启 `LLM_ENABLED=true` 后，补全后的用户问题和结构化硬约束会同步进入 LLM SQL prompt；Safety Gate 会继续检查城市、品项、渠道、本月时间窗和 TopN/LIMIT 是否被保留。城市和品项名称要求使用 `REGEXP` 或 `LIKE` 模糊匹配，避免 `city_name = '杭州'` 无法命中 `杭州市` 这类标准名称；只有通过门禁的 LLM SQL 才会被采纳。
+开启 `LLM_ENABLED=true` 后，补全后的用户问题和结构化硬约束会同步进入 LLM SQL prompt；Safety Gate 会继续检查城市、品项、渠道、本月时间窗和 TopN/LIMIT 是否被保留。城市和品项名称要求使用 `REGEXP` 或 `LIKE` 模糊匹配，避免 `city_name = '杭州'` 无法命中 `杭州市` 这类标准名称；只有通过门禁的 LLM SQL 才会被采纳。LLM 返回的一行 SQL 会先经过后端 formatter 规范化换行，再进入响应对象和 trace，避免最终答案因为来源不同而展示风格不一致。
 
 ### 7.7 启动飞书 CatData 机器人
 
@@ -547,6 +565,19 @@ CatData 的飞书回复使用 Card 2.0，并针对经营数据场景做了轻量
 | LLM SQL | 条件组合复杂、模板覆盖不住的问题 | 泛化强，适合临时组合查询 | 可能漏字段、漏分组、别名不标准 |
 
 SQL 生成模型只负责把已校验的 QueryPlanCoT 和 SchemaGraph 转成 MaxCompute SQL，不决定连接哪个数据库。`database` 是执行路由元信息，由规划阶段在能力边界内给出，并由执行层校验和消费。
+
+模板选择不只看指标名，也看 `SemanticContract.output.shape` 和维度角色。比如“本周华北大区奇迹胶原核销收入各门店top5”会被拆成：
+
+```text
+time_range: this_week
+metrics: ["execution_income"]
+dimensions: ["sy_hospital_name"]
+filters: ["area_name LIKE '%华北%'", "standard_name REGEXP '奇迹胶原'"]
+output.shape: ranking
+top_n: 5
+```
+
+这里的“华北大区”和“奇迹胶原”是过滤条件，“各门店top5”是按门店排行，不是门店名称过滤。参数化模板会据此生成 `GROUP BY b.sy_hospital_name`、`ORDER BY 核销收入 DESC` 和 `LIMIT 5`，并保留大区和品项过滤。这样可以避免只因为问题里出现“门店”就追加 `sy_hospital_name LIKE ...`，也避免 ranking 问题误落到普通 summary 模板。
 
 LLM SQL 采纳链路：
 
@@ -751,6 +782,17 @@ python eval/run_eval.py --api http://localhost:8000 --output eval/eval_result_la
 - Critical Rules 是否通过
 - 口径说明是否覆盖关键业务术语
 
+分层语义评测用于拆开看每层是否真正理解了问题，而不是只看最终 SQL 字符串是否碰巧通过。当前 `eval/layered_semantic_eval_v1.json` 保持 60 条均衡样例，覆盖 `metric_basic / time_semantics / dimension_ranking / composite_filter / ambiguity_clarification / explain_boundary` 六类问题，并在每条 case 中分别断言：
+
+```text
+routing:            是否进入 nl2sql / schema_explain / caliber_explain / diagnosis / unsupported
+semantic_contract:  domain、metrics、dimensions、predicates、output.shape、top_n
+sql:                必要字段、过滤、GROUP BY、ORDER BY、LIMIT、禁用字段
+gate:               validation 是否通过，execution disabled 时是否不执行
+```
+
+例如维度排行类样例会检查“本周华北地区奇迹胶原核销收入门店top5”是否稳定输出 `ranking + sy_hospital_name + top_n=5`，并禁止出现 `sy_hospital_name LIKE` 这类把排行维度误当实体过滤的 SQL。
+
 短期记忆专项评测：
 
 ```powershell
@@ -825,8 +867,12 @@ table_recall >= 85%
 
 ```text
 最近30天北京奇迹胶原核销收入 TOP5门店
+本周华北地区奇迹胶原核销收入门店top5
+本周华北大区奇迹胶原核销收入各门店top5
 昨天整体核销收入、核销GMV、核销人次、核销人数、核销客单价是多少？
 最近30天各门店核销收入 TOP10
+最近30天北京核销收入品项top10
+昨天各城市支付GMV排名前5
 最近30天私域、公域、老带新的核销收入、人次、客单价对比
 最近30天新客和老客核销收入、人次、客单价分别是多少？
 最近30天大单品、常规品、大师团核销收入对比
@@ -858,7 +904,7 @@ table_recall >= 85%
 - 当前 RRF 采用等权融合，后续可基于 Recall@K、Precision@K、MRR 调 Weighted RRF
 - Rerank 模型可能受 DashScope 权限影响，未开通时会 fallback 到本地 reranker
 - 当前结果校验偏结构校验，真实数值正确性仍需要业务侧或数据侧进一步验证
-- 当前语义层是轻量实现，已覆盖核销、支付、渠道、新老客、品项、城市、大区、TopN 和常见时间，但还不是完整指标词典
+- 当前语义层是轻量实现，已覆盖核销、支付、待核销、升单、服务点、订单数、人数、人次、渠道、新老客、品项、城市、大区、TopN 和常见时间，但还不是完整指标词典；趋势、占比、复杂对比和诊断归因仍需要继续沉淀更多样例与规则
 - 当前短期记忆主要是最近 3 轮结构化滑动窗口，已加入独立问题边界判断，但暂未做长期用户偏好、组织级口径记忆和摘要压缩
 - 当前 MCP 只实现能力边界和数据库路由思想，还没有抽象为标准 MCP Server
 - 当前飞书反馈默认采用文本标签降级入口；按钮式反馈依赖飞书后台 card action callback 配置，作为可选增强
@@ -871,7 +917,7 @@ table_recall >= 85%
 短期：
 
 - 补齐长短期记忆：在现有 3 轮滑动窗口基础上，补充摘要压缩、用户偏好和组织级指标口径记忆
-- 继续迭代语义层：优先补核销服务点、支付人数、待核销服务点、趋势、占比、对比等指标语义簇
+- 继续迭代语义层：在已有核销、支付、待核销、服务点、订单数和 TopN 语义簇基础上，继续补趋势、占比、对比、异常诊断等更复杂的经营分析形态
 - 扩展 Reflection：在已有 failure taxonomy、semantic rebuild 和 eval backfill 基础上，继续补充更多真实失败样例和修复策略
 - 增加更多复杂组合问题到 golden eval 和 memory eval，尤其覆盖“删除过滤 + 新增维度”、独立问题误继承、引用回复上下文等真实飞书对话 case
 - 强化 LLM SQL 的 constraint-aware prompt、Safety Gate 和静态修复，持续提升可采纳率

@@ -1,7 +1,11 @@
 ﻿from app.cot_planning.semantic_contract import SemanticContractBuilder
 
 
+import json
+from pathlib import Path
+
 from app.memory.objects import ConversationState, FollowUpDelta
+from eval.run_eval import _evaluate_contract
 
 def test_contract_maps_unverified_synonym_to_inventory_metric():
     contract = SemanticContractBuilder().build("各机构还有多少没核销的金额，排个前十")
@@ -25,12 +29,119 @@ def test_contract_maps_payment_synonym_to_payment_domain():
     assert "is_pay_new = 1" in contract.filters
 
 
-def test_contract_rejects_prediction_and_diagnostic_questions():
+def test_contract_prioritizes_specific_time_and_filter_templates():
     builder = SemanticContractBuilder()
 
-    assert builder.build("帮我预测下个月收入是多少？").intent == "unknown"
-    assert builder.build("为什么昨天收入下降？").intent == "unknown"
-    assert builder.build("帮我分析哪个门店有问题").intent == "unknown"
+    yesterday = builder.build("昨天整体核销收入、核销GMV、核销人次、核销人数、核销客单价是多少？")
+    private_new = builder.build("私域新客本周收入")
+
+    assert yesterday.template_id == "execution_summary_yesterday"
+    assert private_new.template_id == "private_new_customer_income_this_week"
+
+
+def test_contract_compiles_yesterday_new_old_income_into_structured_requirements():
+    contract = SemanticContractBuilder().build("昨天新老客收入")
+
+    assert contract.metrics == ["execution_income"]
+    assert contract.dimensions == ["is_new"]
+    assert contract.output.shape == "breakdown"
+    assert contract.grain == "by_customer_type"
+    assert any(
+        requirement.field == "executed_date"
+        and requirement.operator == "="
+        and requirement.end_expr == "DATE_SUB(CURRENT_DATE(), 1)"
+        for requirement in contract.time_constraints
+    )
+    assert any(
+        requirement.field == "is_new"
+        and requirement.role == "breakdown"
+        and requirement.allowed_output_shapes == ["grouped_rows", "pivot_columns"]
+        for requirement in contract.dimension_requirements
+    )
+    assert any(
+        predicate.field == "is_valid"
+        and predicate.source == "metric_required"
+        for predicate in contract.predicates
+    )
+
+
+def test_contract_compiles_ranking_shape_and_top_n():
+    contract = SemanticContractBuilder().build("最近30天门店核销收入 TOP5")
+
+    assert contract.output.shape == "ranking"
+    assert contract.output.top_n == 5
+    assert contract.output.order_direction == "DESC"
+    assert contract.top_n == 5
+
+
+def test_contract_parses_compact_store_topn_with_area_and_item_filters():
+    builder = SemanticContractBuilder()
+
+    for question in (
+        "本周华北地区奇迹胶原核销收入门店top5",
+        "本周华北大区奇迹胶原核销收入各门店top5",
+    ):
+        contract = builder.build(question)
+
+        assert contract.template_id == "store_income_top10_30d"
+        assert contract.metrics == ["execution_income"]
+        assert contract.dimensions == ["sy_hospital_name"]
+        assert contract.top_n == 5
+        assert contract.output.shape == "ranking"
+        assert contract.output.top_n == 5
+        assert contract.time_range == "this_week"
+        assert "area_name LIKE '%华北%'" in contract.filters
+        assert "standard_name REGEXP '奇迹胶原'" in contract.filters
+        assert "sy_hospital_name LIKE" not in " ".join(contract.filters)
+        assert any(
+            requirement.field == "sy_hospital_name"
+            and requirement.role == "breakdown"
+            for requirement in contract.dimension_requirements
+        )
+
+
+def test_contract_compiles_conversion_cohort_windows():
+    contract = SemanticContractBuilder().build("最近60天支付后30日核销率是多少？")
+    windows = {
+        requirement.field: (requirement.start_expr, requirement.end_expr)
+        for requirement in contract.time_constraints
+        if requirement.semantic_type == "business_date"
+    }
+
+    assert windows["pay_date"] == (
+        "DATE_SUB(CURRENT_DATE(), 59)",
+        "DATE_SUB(CURRENT_DATE(), 30)",
+    )
+    assert windows["executed_date"] == (
+        "DATE_SUB(CURRENT_DATE(), 59)",
+        "DATE_SUB(CURRENT_DATE(), 1)",
+    )
+
+
+def test_contract_treats_single_channel_as_filter_not_breakdown():
+    contract = SemanticContractBuilder().build("私域新客本周收入")
+
+    assert contract.output.shape == "aggregate"
+    assert any(
+        requirement.field == "cx_first_channel"
+        and requirement.role == "filter"
+        for requirement in contract.dimension_requirements
+    )
+
+
+def test_contract_treats_store_ranking_as_a_dimension_not_a_store_name():
+    contract = SemanticContractBuilder().build("30天门店收入排行")
+
+    assert contract.template_id == "store_income_top10_30d"
+    assert "sy_hospital_name LIKE" not in " ".join(contract.filters)
+
+
+def test_contract_separates_prediction_from_diagnostic_questions():
+    builder = SemanticContractBuilder()
+
+    assert builder.build("帮我预测下个月收入是多少？").intent == "unsupported"
+    assert builder.build("为什么昨天收入下降？").intent == "diagnosis"
+    assert builder.build("帮我分析哪个门店有问题").intent == "diagnosis"
 
 
 def test_contract_routes_store_field_question_to_schema_explain():
@@ -77,6 +188,7 @@ def test_contract_keeps_new_old_template_before_single_channel_filter():
 
     assert contract.template_id == "new_old_customer_execution_30d"
     assert "is_new" in contract.dimensions
+    assert "is_new = 1" not in contract.filters
     assert "cx_first_channel = '私域'" in contract.filters
 
 
@@ -108,6 +220,29 @@ def test_contract_maps_oral_payment_income_to_overall_payment_summary():
     assert contract.metrics == ["payment_gmv"]
     assert "is_paydate_cash = 0" in contract.filters
     assert "is_pay_new = 1" not in contract.filters
+
+
+def test_contract_maps_atomic_metric_words_without_metric_bleed():
+    builder = SemanticContractBuilder()
+
+    execution_gmv = builder.build("核销gmv")
+    assert execution_gmv.metrics == ["execution_gmv"]
+    assert execution_gmv.template_id == "execution_metric_summary_30d"
+    assert builder.build("支付订单数").metrics == ["payment_order_count"]
+    assert builder.build("支付人数").metrics == ["payment_user_count"]
+    assert builder.build("支付人次").metrics == ["payment_visit_count"]
+    assert builder.build("待核销订单数").metrics == ["unverified_order_count"]
+    assert builder.build("升单订单数").metrics == ["upgrade_order_count"]
+
+
+def test_contract_maps_item_total_cost_to_gross_margin_table_metric():
+    contract = SemanticContractBuilder().build("品项总成本")
+
+    assert contract.template_id == "item_gross_margin_summary"
+    assert contract.domain == "item_gross_margin"
+    assert contract.metrics == ["item_total_cost"]
+    assert "standard_name" in contract.dimensions
+    assert "ware_manual_cost" in contract.required_fields
 
 
 def test_contract_routes_dimension_breakdown_without_top_to_dynamic_templates():
@@ -244,3 +379,67 @@ def test_contract_routes_membership_question_to_schema_explain():
 
     assert contract.intent == "schema_explain"
     assert "membership_level" in contract.required_fields
+
+
+def test_layered_semantic_eval_set_has_complete_balanced_structure():
+    eval_path = (
+        Path(__file__).resolve().parents[1]
+        / "eval"
+        / "layered_semantic_eval_v1.json"
+    )
+    payload = json.loads(eval_path.read_text(encoding="utf-8"))
+    cases = payload["cases"]
+
+    assert len(cases) == 60
+    assert len({case["id"] for case in cases}) == 60
+    assert all(case.get("source_metric", {}).get("row") for case in cases)
+    assert {
+        "metric_basic",
+        "time_semantics",
+        "dimension_ranking",
+        "composite_filter",
+        "ambiguity_clarification",
+        "explain_boundary",
+    } == {case["category"] for case in cases}
+
+
+def test_layered_contract_evaluator_catches_missing_required_predicate():
+    expected = {
+        "metrics": ["execution_income"],
+        "predicates": [
+            {
+                "field": "is_valid",
+                "operator": "=",
+                "values": ["1"],
+                "source": "metric_required",
+            },
+            {
+                "field": "is_new",
+                "operator": "=",
+                "values": ["1"],
+                "source": "user",
+            },
+        ],
+        "output": {"shape": "aggregate"},
+    }
+    actual = {
+        "metrics": ["execution_income"],
+        "predicates": [
+            {
+                "field": "is_valid",
+                "operator": "=",
+                "values": ["1"],
+                "source": "metric_required",
+            },
+        ],
+        "output": {"shape": "aggregate", "top_n": None},
+    }
+
+    checks = {
+        name: passed
+        for name, passed, _detail in _evaluate_contract(expected, actual)
+    }
+
+    assert checks["contract:metrics"] is True
+    assert checks["contract:predicates"] is False
+    assert checks["contract:output"] is True

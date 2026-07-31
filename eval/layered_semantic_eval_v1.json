@@ -1,0 +1,1251 @@
+{
+  "meta": {
+    "name": "Chain-AskData 分层语义评测集",
+    "version": "1.0",
+    "created_at": "2026-07-31",
+    "source": {
+      "workbook": "连锁指标字典",
+      "sheet_id": "hAOM9n",
+      "sheet_name": "衍生指标",
+      "url": "https://soyoung.feishu.cn/sheets/WQRbsbh0QhEfuPt6onHcGcHbnGh?sheet=hAOM9n"
+    },
+    "purpose": "分别评估路由、结构化语义契约、SQL 语义和最终 Gate，不以 SQL 字符串完全一致作为唯一标准。",
+    "scope": {
+      "supported": "当前版本已治理的核销、支付、待核销、维度切片和解释类问题",
+      "clarification": "支付/核销域、统计对象或口径无法唯一确定的问题",
+      "boundary": "诊断、预测及尚无可靠语义资产的问题"
+    },
+    "layers": [
+      "routing",
+      "semantic_contract",
+      "sql",
+      "gate",
+      "answer"
+    ],
+    "distribution": {
+      "metric_basic": 15,
+      "time_semantics": 10,
+      "dimension_ranking": 10,
+      "composite_filter": 10,
+      "ambiguity_clarification": 5,
+      "explain_boundary": 10,
+      "total": 60
+    },
+    "quality_gates": {
+      "overall": 80,
+      "hard": 75,
+      "critical_rule": 95,
+      "layers": {
+        "routing": 90,
+        "semantic_contract": 85,
+        "sql": 95,
+        "gate": 95,
+        "answer": 80
+      }
+    },
+    "pass_criteria": "整体>=80%，困难样例>=75%，关键规则>=95%，并满足各层独立门槛",
+    "gold_policy": [
+      "飞书指标表用于问题设计和口径溯源，不直接把存在冲突或缺失的 SQL 复制为金标。",
+      "Contract 校验指标、时间、维度角色、谓词来源和输出形态。",
+      "SQL 校验必要语义片段和禁用字段，不要求文本完全一致。",
+      "当前不支持的能力必须不生成 SQL。"
+    ]
+  },
+  "cases": [
+    {
+      "id": "SEM_001",
+      "question": "昨天核销收入是多少",
+      "category": "metric_basic",
+      "difficulty": "easy",
+      "source_metric": {"row": 9, "name": "核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_tables": ["dm_opt_qy_user_execution_record_all_d"],
+      "expected_fields": ["exe_income", "executed_date", "dp", "is_valid"],
+      "expected_contract": {
+        "domain": "execution",
+        "metrics": ["execution_income"],
+        "dimensions": [],
+        "time_range": "yesterday",
+        "predicates": [{"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"}],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["SUM(", "exe_income", "is_valid = 1", "executed_date = DATE_SUB(CURRENT_DATE(), 1)"],
+      "forbidden_sql_patterns": ["is_pay_new", "product_name"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true, "forbidden_execution_statuses": ["blocked"]},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["metric", "business_date", "gate"]
+    },
+    {
+      "id": "SEM_002",
+      "question": "最近30天核销GMV",
+      "category": "metric_basic",
+      "difficulty": "easy",
+      "source_metric": {"row": 2, "name": "核销GMV"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_gmv"],
+      "expected_tables": ["dm_opt_qy_user_execution_record_all_d"],
+      "expected_fields": ["exe_amount", "executed_date", "dp", "is_valid"],
+      "expected_contract": {
+        "domain": "execution",
+        "metrics": ["execution_gmv"],
+        "dimensions": [],
+        "time_range": "last_30d",
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["SUM(", "exe_amount", "is_valid = 1"],
+      "forbidden_sql_patterns": ["pay_gmv"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["derived_metric", "domain"]
+    },
+    {
+      "id": "SEM_003",
+      "question": "最近30天核销服务点数",
+      "category": "metric_basic",
+      "difficulty": "easy",
+      "source_metric": {"row": 16, "name": "核销服务点数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_service_point_count"],
+      "expected_tables": ["dm_opt_qy_user_execution_record_all_d"],
+      "expected_fields": ["exe_cnt", "executed_date", "dp", "is_valid"],
+      "expected_contract": {
+        "domain": "execution",
+        "metrics": ["execution_service_point_count"],
+        "dimensions": [],
+        "predicates": [{"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"}],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["SUM(", "exe_cnt", "is_valid = 1"],
+      "forbidden_sql_patterns": ["left_num"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["metric_formula", "execution_domain"]
+    },
+    {
+      "id": "SEM_004",
+      "question": "最近30天核销人数",
+      "category": "metric_basic",
+      "difficulty": "easy",
+      "source_metric": {"row": 23, "name": "核销人数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_user_count"],
+      "expected_tables": ["dm_opt_qy_user_execution_record_all_d"],
+      "expected_fields": ["customer_id", "executed_date", "dp", "is_valid"],
+      "expected_contract": {
+        "domain": "execution",
+        "metrics": ["execution_user_count"],
+        "dimensions": [],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["COUNT(DISTINCT", "customer_id", "is_valid = 1"],
+      "forbidden_sql_patterns": ["verify_date_id"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["count_object", "metric_formula"]
+    },
+    {
+      "id": "SEM_005",
+      "question": "最近30天核销人次",
+      "category": "metric_basic",
+      "difficulty": "easy",
+      "source_metric": {"row": 33, "name": "核销人次"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_visit_count"],
+      "expected_tables": ["dm_opt_qy_user_execution_record_all_d"],
+      "expected_fields": ["verify_date_id", "executed_date", "dp", "is_valid"],
+      "expected_contract": {
+        "domain": "execution",
+        "metrics": ["execution_visit_count"],
+        "dimensions": [],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["COUNT(DISTINCT", "verify_date_id", "is_valid = 1"],
+      "forbidden_sql_patterns": ["COUNT(DISTINCT customer_id) AS 核销人次"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["count_object", "metric_formula"]
+    },
+    {
+      "id": "SEM_006",
+      "question": "最近30天核销订单数",
+      "category": "metric_basic",
+      "difficulty": "easy",
+      "source_metric": {"row": 40, "name": "核销订单数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_order_count"],
+      "expected_tables": ["dm_opt_qy_user_execution_record_all_d"],
+      "expected_fields": ["main_order_id", "executed_date", "dp", "is_valid"],
+      "expected_contract": {
+        "domain": "execution",
+        "metrics": ["execution_order_count"],
+        "dimensions": [],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["COUNT(DISTINCT", "main_order_id", "is_valid = 1"],
+      "forbidden_sql_patterns": ["pay_date"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["count_object", "domain"]
+    },
+    {
+      "id": "SEM_007",
+      "question": "最近30天核销客单价",
+      "category": "metric_basic",
+      "difficulty": "medium",
+      "source_metric": {"row": 47, "name": "核销客单价"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_aov_by_visit"],
+      "expected_tables": ["dm_opt_qy_user_execution_record_all_d"],
+      "expected_fields": ["exe_income", "verify_date_id"],
+      "expected_contract": {
+        "domain": "execution",
+        "metrics": ["execution_aov_by_visit"],
+        "dimensions": [],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["SUM(", "exe_income", "NULLIF(", "COUNT(DISTINCT", "verify_date_id"],
+      "forbidden_sql_patterns": ["customer_id),0) AS 核销客单价"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["ratio_formula", "denominator"]
+    },
+    {
+      "id": "SEM_008",
+      "question": "最近30天支付订单数",
+      "category": "metric_basic",
+      "difficulty": "easy",
+      "source_metric": {"row": 54, "name": "支付订单数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_order_count"],
+      "expected_tables": ["dm_opt_qy_order_info_all_d"],
+      "expected_fields": ["main_order_id", "pay_date", "dp", "is_paydate_cash"],
+      "expected_contract": {
+        "domain": "payment",
+        "metrics": ["payment_order_count"],
+        "dimensions": [],
+        "predicates": [{"field": "is_paydate_cash", "operator": "=", "values": ["0"], "source": "metric_required"}],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["COUNT(DISTINCT", "main_order_id", "is_paydate_cash = 0"],
+      "forbidden_sql_patterns": ["is_valid = 1"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["payment_domain", "count_object"]
+    },
+    {
+      "id": "SEM_009",
+      "question": "最近30天支付人数",
+      "category": "metric_basic",
+      "difficulty": "medium",
+      "source_metric": {"row": 153, "name": "支付人数相关口径"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_user_count"],
+      "expected_tables": ["dm_opt_qy_order_info_all_d"],
+      "expected_fields": ["uid", "pay_date", "dp", "is_paydate_cash"],
+      "expected_contract": {
+        "domain": "payment",
+        "metrics": ["payment_user_count"],
+        "dimensions": [],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["COUNT(DISTINCT", "uid", "is_paydate_cash = 0"],
+      "forbidden_sql_patterns": ["customer_id"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["requested_metric_only", "count_object"]
+    },
+    {
+      "id": "SEM_010",
+      "question": "最近30天支付客单价",
+      "category": "metric_basic",
+      "difficulty": "medium",
+      "source_metric": {"row": 151, "name": "支付客单价相关口径"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_aov_by_user_day"],
+      "expected_tables": ["dm_opt_qy_order_info_all_d"],
+      "expected_fields": ["pay_gmv", "pay_date", "uid"],
+      "expected_contract": {
+        "domain": "payment",
+        "metrics": ["payment_aov_by_user_day"],
+        "dimensions": [],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["SUM(", "pay_gmv", "NULLIF(", "pay_date", "uid"],
+      "forbidden_sql_patterns": ["verify_date_id"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["requested_metric_only", "ratio_formula"]
+    },
+    {
+      "id": "SEM_011",
+      "question": "最近30天0元核销订单数",
+      "category": "metric_basic",
+      "difficulty": "medium",
+      "source_metric": {"row": 46, "name": "0元核销订单数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["zero_income_order_count"],
+      "expected_tables": ["dm_opt_qy_user_execution_record_all_d"],
+      "expected_fields": ["main_order_id", "exe_income", "is_valid"],
+      "expected_contract": {
+        "metrics": ["zero_income_order_count"],
+        "dimensions": [],
+        "predicates": [
+          {"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"},
+          {"field": "exe_income", "operator": "=", "values": ["0"], "source": "user"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["COUNT(DISTINCT", "main_order_id", "exe_income = 0", "is_valid = 1"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["metric_required_predicate", "user_predicate"]
+    },
+    {
+      "id": "SEM_012",
+      "question": "截至昨天待核销金额",
+      "category": "metric_basic",
+      "difficulty": "medium",
+      "source_metric": {"row": 199, "name": "待核销GMV"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["unverified_amount"],
+      "expected_tables": ["dm_opt_qy_order_info_all_d"],
+      "expected_fields": ["left_gmv", "left_num", "dp"],
+      "expected_contract": {
+        "domain": "unverified_inventory",
+        "metrics": ["unverified_amount"],
+        "dimensions": [],
+        "time_range": "as_of_yesterday",
+        "predicates": [{"field": "left_num", "operator": ">", "values": ["0"], "source": "metric_required"}],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["SUM(", "left_gmv", "left_num > 0"],
+      "forbidden_sql_patterns": ["pay_date BETWEEN", "executed_date BETWEEN"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["snapshot_semantics", "unverified_domain"]
+    },
+    {
+      "id": "SEM_013",
+      "question": "截至昨天待核销服务点数",
+      "category": "metric_basic",
+      "difficulty": "medium",
+      "source_metric": {"row": 194, "name": "待核销服务点数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["unverified_service_point_count"],
+      "expected_tables": ["dm_opt_qy_order_info_all_d"],
+      "expected_fields": ["left_num", "dp"],
+      "expected_contract": {
+        "domain": "unverified_inventory",
+        "metrics": ["unverified_service_point_count"],
+        "dimensions": [],
+        "predicates": [{"field": "left_num", "operator": ">", "values": ["0"], "source": "metric_required"}],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["SUM(", "left_num", "left_num > 0"],
+      "forbidden_sql_patterns": ["exe_cnt"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["inventory_metric", "field_mapping"]
+    },
+    {
+      "id": "SEM_014",
+      "question": "最近30天单服务点收入",
+      "category": "metric_basic",
+      "difficulty": "hard",
+      "source_metric": {"row": 91, "name": "单服务点收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["income_per_service_point"],
+      "expected_tables": ["dm_opt_qy_user_execution_record_all_d"],
+      "expected_fields": ["exe_income", "exe_cnt"],
+      "expected_contract": {
+        "metrics": ["income_per_service_point"],
+        "dimensions": [],
+        "calculation": "aggregate",
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["SUM(", "exe_income", "NULLIF(", "SUM(", "exe_cnt"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["derived_ratio", "zero_division"]
+    },
+    {
+      "id": "SEM_015",
+      "question": "最近30天人均核销服务点",
+      "category": "metric_basic",
+      "difficulty": "hard",
+      "source_metric": {"row": 22, "name": "核销服务点数/核销人数组合口径"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["service_points_per_user"],
+      "expected_tables": ["dm_opt_qy_user_execution_record_all_d"],
+      "expected_fields": ["exe_cnt", "customer_id"],
+      "expected_contract": {
+        "metrics": ["service_points_per_user"],
+        "dimensions": [],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["SUM(", "exe_cnt", "NULLIF(", "COUNT(DISTINCT", "customer_id"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["derived_ratio", "denominator"]
+    },
+
+    {
+      "id": "SEM_016",
+      "question": "本月核销收入",
+      "category": "time_semantics",
+      "difficulty": "medium",
+      "source_metric": {"row": 9, "name": "核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "time_range": "this_month_mtd",
+        "time_constraints": [
+          {"field": "dp", "semantic_type": "snapshot_partition", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"},
+          {"field": "executed_date", "semantic_type": "business_date", "operator": "between", "start_expr": "DATETRUNC(CURRENT_DATE(), 'MONTH')", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["executed_date", "DATE_SUB(CURRENT_DATE(), 1)"],
+      "forbidden_sql_patterns": ["executed_date BETWEEN DATE_SUB(CURRENT_DATE(),30)"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR002_mtd"],
+      "evaluation_focus": ["mtd", "snapshot_vs_business_date"]
+    },
+    {
+      "id": "SEM_017",
+      "question": "本周支付GMV",
+      "category": "time_semantics",
+      "difficulty": "medium",
+      "source_metric": {"row": 78, "name": "支付GMV相关口径"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_gmv"],
+      "expected_contract": {
+        "time_range": "this_week",
+        "time_constraints": [
+          {"field": "dp", "semantic_type": "snapshot_partition", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"},
+          {"field": "pay_date", "semantic_type": "business_date", "operator": "between", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["pay_date", "WEEKDAY(", "is_paydate_cash = 0"],
+      "forbidden_sql_patterns": ["executed_date BETWEEN"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["week_range", "payment_date"]
+    },
+    {
+      "id": "SEM_018",
+      "question": "昨天核销收入和核销人次",
+      "category": "time_semantics",
+      "difficulty": "medium",
+      "source_metric": {"row": 9, "name": "核销收入、核销人次"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income", "execution_visit_count"],
+      "expected_contract": {
+        "time_range": "yesterday",
+        "time_constraints": [
+          {"field": "dp", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"},
+          {"field": "executed_date", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"}
+        ],
+        "template_id": "execution_summary_yesterday"
+      },
+      "expected_sql_must_contain": ["exe_income", "verify_date_id", "executed_date = DATE_SUB(CURRENT_DATE(), 1)"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["multi_metric", "yesterday"]
+    },
+    {
+      "id": "SEM_019",
+      "question": "最近7天核销收入",
+      "category": "time_semantics",
+      "difficulty": "easy",
+      "source_metric": {"row": 9, "name": "核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "time_range": "last_7d",
+        "time_constraints": [
+          {"field": "dp", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"},
+          {"field": "executed_date", "operator": "between", "start_expr": "DATE_SUB(CURRENT_DATE(), 7)", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"}
+        ]
+      },
+      "expected_sql_must_contain": ["executed_date BETWEEN DATE_SUB(CURRENT_DATE(), 7)", "DATE_SUB(CURRENT_DATE(), 1)"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["rolling_window"]
+    },
+    {
+      "id": "SEM_020",
+      "question": "最近90天奇迹胶原渗透率",
+      "category": "time_semantics",
+      "difficulty": "hard",
+      "source_metric": {"row": 88, "name": "BBL HERO渗透率"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["standard_item_penetration"],
+      "expected_contract": {
+        "time_range": "last_90d",
+        "template_id": "standard_item_penetration_90d",
+        "time_constraints": [
+          {"field": "dp", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"},
+          {"field": "executed_date", "operator": "between", "start_expr": "DATE_SUB(CURRENT_DATE(), 90)", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["customer_id", "standard_name", "奇迹胶原", "executed_date"],
+      "forbidden_sql_patterns": ["product_name"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR005_item"],
+      "evaluation_focus": ["penetration", "rolling_90d"]
+    },
+    {
+      "id": "SEM_021",
+      "question": "截至昨天全量待核销金额",
+      "category": "time_semantics",
+      "difficulty": "hard",
+      "source_metric": {"row": 199, "name": "待核销GMV"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["unverified_amount"],
+      "expected_contract": {
+        "time_range": "as_of_yesterday",
+        "time_constraints": [{"field": "dp", "semantic_type": "snapshot_partition", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"}]
+      },
+      "expected_sql_must_contain": ["dp = DATE_SUB(CURRENT_DATE(), 1)", "left_num > 0"],
+      "forbidden_sql_patterns": ["pay_date", "executed_date"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["as_of_snapshot", "no_business_date"]
+    },
+    {
+      "id": "SEM_022",
+      "question": "最近30天支付后核销率",
+      "category": "time_semantics",
+      "difficulty": "hard",
+      "source_metric": {"row": 93, "name": "30天支付核销率"},
+      "expected_intent": "nl2sql",
+      "expected_contract": {
+        "calculation": "conversion_rate",
+        "template_id": "pay_to_verify_rate_30d",
+        "time_constraints": [
+          {"field": "dp", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"},
+          {"field": "pay_date", "operator": "between", "start_expr": "DATE_SUB(CURRENT_DATE(), 59)", "end_expr": "DATE_SUB(CURRENT_DATE(), 30)"},
+          {"field": "executed_date", "operator": "between", "start_expr": "DATE_SUB(CURRENT_DATE(), 59)", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_tables": ["dm_opt_qy_order_info_all_d", "dm_opt_qy_user_execution_record_all_d"],
+      "expected_sql_must_contain": ["pay_date", "executed_date", "is_paydate_cash = 0", "is_valid = 1"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["cohort_window", "dual_domain"]
+    },
+    {
+      "id": "SEM_023",
+      "question": "本月支付订单数",
+      "category": "time_semantics",
+      "difficulty": "medium",
+      "source_metric": {"row": 54, "name": "支付订单数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_order_count"],
+      "expected_contract": {
+        "time_range": "this_month_mtd",
+        "time_constraints": [
+          {"field": "dp", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"},
+          {"field": "pay_date", "operator": "between", "start_expr": "DATETRUNC(CURRENT_DATE(), 'MONTH')", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"}
+        ]
+      },
+      "expected_sql_must_contain": ["pay_date", "main_order_id", "is_paydate_cash = 0"],
+      "forbidden_sql_patterns": ["pay_date BETWEEN DATE_SUB(CURRENT_DATE(),30)"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR002_mtd"],
+      "evaluation_focus": ["mtd_payment"]
+    },
+    {
+      "id": "SEM_024",
+      "question": "本周核销服务点数",
+      "category": "time_semantics",
+      "difficulty": "medium",
+      "source_metric": {"row": 16, "name": "核销服务点数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_service_point_count"],
+      "expected_contract": {
+        "time_range": "this_week",
+        "time_constraints": [
+          {"field": "dp", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"},
+          {"field": "executed_date", "operator": "between", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"}
+        ]
+      },
+      "expected_sql_must_contain": ["executed_date", "WEEKDAY(", "exe_cnt"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["week_execution"]
+    },
+    {
+      "id": "SEM_025",
+      "question": "最近60天支付GMV",
+      "category": "time_semantics",
+      "difficulty": "medium",
+      "source_metric": {"row": 78, "name": "支付GMV相关口径"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_gmv"],
+      "expected_contract": {
+        "time_range": "last_60d",
+        "time_constraints": [
+          {"field": "dp", "operator": "=", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"},
+          {"field": "pay_date", "operator": "between", "start_expr": "DATE_SUB(CURRENT_DATE(), 60)", "end_expr": "DATE_SUB(CURRENT_DATE(), 1)"}
+        ]
+      },
+      "expected_sql_must_contain": ["pay_gmv"],
+      "expected_sql_any_of": [
+        ["pay_date BETWEEN DATE_SUB(CURRENT_DATE(), 60)", "DATE_SUB(CURRENT_DATE(), 1)"],
+        ["pay_date >= DATE_SUB(CURRENT_DATE(), 60)", "pay_date <= DATE_SUB(CURRENT_DATE(), 1)"]
+      ],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["rolling_60d", "payment_date"]
+    },
+
+    {
+      "id": "SEM_026",
+      "question": "本周华北地区奇迹胶原核销收入门店top5",
+      "category": "dimension_ranking",
+      "difficulty": "hard",
+      "source_metric": {"row": 9, "name": "核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "template_id": "store_income_top10_30d",
+        "time_range": "this_week",
+        "dimensions": ["sy_hospital_name"],
+        "dimension_requirements": [{"field": "sy_hospital_name", "role": "breakdown"}],
+        "predicates": [
+          {"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"},
+          {"field": "area_name", "operator": "LIKE", "values": ["%华北%"], "source": "user"},
+          {"field": "standard_name", "operator": "REGEXP", "values": ["奇迹胶原"], "source": "user"}
+        ],
+        "top_n": 5,
+        "output": {"shape": "ranking", "top_n": 5, "order_by_metric": "execution_income", "order_direction": "DESC"}
+      },
+      "expected_fields": ["sy_hospital_name", "exe_income", "area_name", "standard_name"],
+      "expected_sql_must_contain": ["sy_hospital_name", "area_name", "华北", "standard_name REGEXP '奇迹胶原'", "GROUP BY", "ORDER BY", "LIMIT 5", "WEEKDAY("],
+      "forbidden_sql_patterns": ["sy_hospital_name LIKE", "product_name"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR004_store", "CR005_item"],
+      "evaluation_focus": ["dimension_role", "topn", "area_filter", "item_filter", "phrase_boundary"]
+    },
+    {
+      "id": "SEM_027",
+      "question": "最近30天按城市看核销收入",
+      "category": "dimension_ranking",
+      "difficulty": "medium",
+      "source_metric": {"row": 9, "name": "核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": ["city_name"],
+        "dimension_requirements": [{"field": "city_name", "role": "breakdown"}],
+        "output": {"shape": "breakdown"}
+      },
+      "expected_fields": ["city_name", "exe_income"],
+      "expected_sql_must_contain": ["city_name", "GROUP BY"],
+      "forbidden_sql_patterns": ["product_name"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR003_city"],
+      "evaluation_focus": ["dimension_mapping", "grouping"]
+    },
+    {
+      "id": "SEM_028",
+      "question": "最近30天各大区支付GMV前3名",
+      "category": "dimension_ranking",
+      "difficulty": "hard",
+      "source_metric": {"row": 78, "name": "支付GMV相关口径"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_gmv"],
+      "expected_contract": {
+        "dimensions": ["area_name"],
+        "dimension_requirements": [{"field": "area_name", "role": "breakdown"}],
+        "top_n": 3,
+        "output": {"shape": "ranking", "top_n": 3, "order_by_metric": "payment_gmv"}
+      },
+      "expected_fields": ["area_name", "pay_gmv"],
+      "expected_sql_must_contain": ["area_name", "GROUP BY", "ORDER BY", "LIMIT 3"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["area_dimension", "topn"]
+    },
+    {
+      "id": "SEM_029",
+      "question": "最近30天品项核销收入前10名",
+      "category": "dimension_ranking",
+      "difficulty": "medium",
+      "source_metric": {"row": 14, "name": "品项核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": ["standard_name"],
+        "dimension_requirements": [{"field": "standard_name", "role": "breakdown"}],
+        "top_n": 10,
+        "output": {"shape": "ranking", "top_n": 10}
+      },
+      "expected_fields": ["standard_name", "exe_income"],
+      "expected_sql_must_contain": ["standard_name", "GROUP BY", "ORDER BY", "LIMIT 10"],
+      "forbidden_sql_patterns": ["product_name"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR005_item"],
+      "evaluation_focus": ["item_dimension", "topn"]
+    },
+    {
+      "id": "SEM_030",
+      "question": "最近30天各品类核销收入",
+      "category": "dimension_ranking",
+      "difficulty": "medium",
+      "source_metric": {"row": 13, "name": "品类核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": ["revenue_category"],
+        "dimension_requirements": [{"field": "revenue_category", "role": "breakdown"}],
+        "output": {"shape": "comparison"}
+      },
+      "expected_fields": ["revenue_category", "exe_income"],
+      "expected_sql_must_contain": ["revenue_category", "GROUP BY"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["governed_category"]
+    },
+    {
+      "id": "SEM_031",
+      "question": "最近30天新老客核销收入",
+      "category": "dimension_ranking",
+      "difficulty": "hard",
+      "source_metric": {"row": 9, "name": "新老客核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": ["is_new"],
+        "dimension_requirements": [{"field": "is_new", "role": "breakdown", "values": ["1", "0"]}],
+        "output": {"shape": "breakdown"}
+      },
+      "expected_fields": ["is_new", "exe_income"],
+      "expected_sql_must_contain": ["is_new", "GROUP BY"],
+      "forbidden_sql_patterns": ["is_pay_new"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR007_newold"],
+      "evaluation_focus": ["new_old_dimension", "domain_caliber"]
+    },
+    {
+      "id": "SEM_032",
+      "question": "最近30天按渠道看核销收入",
+      "category": "dimension_ranking",
+      "difficulty": "medium",
+      "source_metric": {"row": 15, "name": "渠道核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": ["cx_first_channel"],
+        "dimension_requirements": [{"field": "cx_first_channel", "role": "breakdown"}],
+        "output": {"shape": "breakdown"}
+      },
+      "expected_fields": ["cx_first_channel", "exe_income"],
+      "expected_sql_must_contain": ["cx_first_channel", "GROUP BY"],
+      "forbidden_sql_patterns": ["channel_type"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR006_channel"],
+      "evaluation_focus": ["channel_dimension"]
+    },
+    {
+      "id": "SEM_033",
+      "question": "最近30天门店支付GMV前10名",
+      "category": "dimension_ranking",
+      "difficulty": "medium",
+      "source_metric": {"row": 78, "name": "支付GMV相关口径"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_gmv"],
+      "expected_contract": {
+        "dimensions": ["sy_hospital_name"],
+        "dimension_requirements": [{"field": "sy_hospital_name", "role": "breakdown"}],
+        "top_n": 10,
+        "output": {"shape": "ranking", "top_n": 10}
+      },
+      "expected_sql_must_contain": ["sy_hospital_name", "pay_gmv", "ORDER BY", "LIMIT 10"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR004_store"],
+      "evaluation_focus": ["payment_ranking"]
+    },
+    {
+      "id": "SEM_034",
+      "question": "最近30天按城市看支付GMV",
+      "category": "dimension_ranking",
+      "difficulty": "hard",
+      "source_metric": {"row": 78, "name": "支付GMV相关口径"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_gmv"],
+      "expected_contract": {
+        "dimensions": ["city_name"],
+        "dimension_requirements": [{"field": "city_name", "role": "breakdown"}],
+        "output": {"shape": "breakdown"}
+      },
+      "expected_sql_must_contain": ["city_name", "pay_gmv", "GROUP BY"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR003_city"],
+      "evaluation_focus": ["cross_domain_dimension"]
+    },
+    {
+      "id": "SEM_035",
+      "question": "最近30天品项核销收入占比前20名",
+      "category": "dimension_ranking",
+      "difficulty": "hard",
+      "source_metric": {"row": 14, "name": "品项核销收入衍生占比"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": ["standard_name"],
+        "calculation": "ratio",
+        "top_n": 20,
+        "output": {"shape": "ranking", "top_n": 20}
+      },
+      "expected_sql_must_contain": ["standard_name", "exe_income", "ORDER BY", "LIMIT 20"],
+      "forbidden_sql_patterns": ["product_name"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR005_item"],
+      "evaluation_focus": ["ratio", "item_ranking"]
+    },
+
+    {
+      "id": "SEM_036",
+      "question": "最近30天北京新客核销收入",
+      "category": "composite_filter",
+      "difficulty": "hard",
+      "source_metric": {"row": 10, "name": "新客核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": [],
+        "predicates": [
+          {"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"},
+          {"field": "is_new", "operator": "=", "values": ["1"], "source": "user"},
+          {"field": "city_name", "operator": "LIKE", "values": ["%北京%"], "source": "user"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["is_new = 1", "city_name", "北京", "executed_date"],
+      "forbidden_sql_patterns": ["is_pay_new"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR003_city", "CR007_newold"],
+      "evaluation_focus": ["predicate_completeness", "new_customer"]
+    },
+    {
+      "id": "SEM_037",
+      "question": "本周私域新客核销收入",
+      "category": "composite_filter",
+      "difficulty": "hard",
+      "source_metric": {"row": 15, "name": "渠道核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": ["cx_first_channel"],
+        "template_id": "private_new_customer_income_this_week",
+        "predicates": [
+          {"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"},
+          {"field": "is_new", "operator": "=", "values": ["1"], "source": "user"},
+          {"field": "cx_first_channel", "operator": "=", "values": ["私域"], "source": "user"}
+        ],
+        "dimension_requirements": [{"field": "cx_first_channel", "role": "filter", "values": ["私域"]}],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["is_new = 1", "cx_first_channel = '私域'", "WEEKDAY("],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR006_channel", "CR007_newold"],
+      "evaluation_focus": ["multi_predicate", "dimension_role", "week"]
+    },
+    {
+      "id": "SEM_038",
+      "question": "最近30天上海大单品核销收入",
+      "category": "composite_filter",
+      "difficulty": "hard",
+      "source_metric": {"row": 12, "name": "大单品核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": ["revenue_category"],
+        "predicates": [
+          {"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"},
+          {"field": "revenue_category", "operator": "=", "values": ["大单品"], "source": "user"},
+          {"field": "city_name", "operator": "LIKE", "values": ["%上海%"], "source": "user"}
+        ],
+        "dimension_requirements": [{"field": "revenue_category", "role": "filter", "values": ["大单品"]}],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["revenue_category = '大单品'", "city_name", "上海"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR003_city"],
+      "evaluation_focus": ["category_filter", "city_filter"]
+    },
+    {
+      "id": "SEM_039",
+      "question": "最近30天北京私域新客核销收入",
+      "category": "composite_filter",
+      "difficulty": "hard",
+      "source_metric": {"row": 10, "name": "新客核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": ["cx_first_channel"],
+        "predicates": [
+          {"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"},
+          {"field": "is_new", "operator": "=", "values": ["1"], "source": "user"},
+          {"field": "cx_first_channel", "operator": "=", "values": ["私域"], "source": "user"},
+          {"field": "city_name", "operator": "LIKE", "values": ["%北京%"], "source": "user"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["is_new = 1", "cx_first_channel = '私域'", "city_name", "北京"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR003_city", "CR006_channel", "CR007_newold"],
+      "evaluation_focus": ["four_predicates", "gate_completeness"]
+    },
+    {
+      "id": "SEM_040",
+      "question": "最近30天广州老带新核销人数",
+      "category": "composite_filter",
+      "difficulty": "hard",
+      "source_metric": {"row": 28, "name": "老带新核销人数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_user_count"],
+      "expected_contract": {
+        "dimensions": ["cx_first_channel"],
+        "predicates": [
+          {"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"},
+          {"field": "cx_first_channel", "operator": "=", "values": ["老带新"], "source": "user"},
+          {"field": "city_name", "operator": "LIKE", "values": ["%广州%"], "source": "user"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["COUNT(DISTINCT", "customer_id", "cx_first_channel = '老带新'", "广州"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR003_city", "CR006_channel"],
+      "evaluation_focus": ["channel_filter", "count_object"]
+    },
+    {
+      "id": "SEM_041",
+      "question": "最近30天深圳奇迹胶原品项核销收入",
+      "category": "composite_filter",
+      "difficulty": "hard",
+      "source_metric": {"row": 14, "name": "品项核销收入"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_income"],
+      "expected_contract": {
+        "dimensions": ["standard_name"],
+        "predicates": [
+          {"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"},
+          {"field": "city_name", "operator": "LIKE", "values": ["%深圳%"], "source": "user"},
+          {"field": "standard_name", "operator": "REGEXP", "values": ["奇迹胶原"], "source": "user"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["standard_name REGEXP '奇迹胶原'", "city_name", "深圳"],
+      "forbidden_sql_patterns": ["product_name"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR003_city", "CR005_item"],
+      "evaluation_focus": ["item_filter", "city_filter"]
+    },
+    {
+      "id": "SEM_042",
+      "question": "最近30天华北大单品核销服务点数",
+      "category": "composite_filter",
+      "difficulty": "hard",
+      "source_metric": {"row": 19, "name": "大单品核销服务点数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["execution_service_point_count"],
+      "expected_contract": {
+        "dimensions": ["revenue_category"],
+        "predicates": [
+          {"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"},
+          {"field": "revenue_category", "operator": "=", "values": ["大单品"], "source": "user"},
+          {"field": "area_name", "operator": "LIKE", "values": ["%华北%"], "source": "user"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["exe_cnt", "revenue_category = '大单品'", "area_name", "华北"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp"],
+      "evaluation_focus": ["area_filter", "category_filter"]
+    },
+    {
+      "id": "SEM_043",
+      "question": "最近30天上海新客支付GMV",
+      "category": "composite_filter",
+      "difficulty": "hard",
+      "source_metric": {"row": 63, "name": "新客品类支付GMV相关口径"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_gmv"],
+      "expected_contract": {
+        "dimensions": [],
+        "predicates": [
+          {"field": "is_paydate_cash", "operator": "=", "values": ["0"], "source": "metric_required"},
+          {"field": "is_pay_new", "operator": "=", "values": ["1"], "source": "user"},
+          {"field": "city_name", "operator": "LIKE", "values": ["%上海%"], "source": "user"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["pay_gmv", "is_pay_new = 1", "city_name", "上海"],
+      "forbidden_sql_patterns": ["is_new = 1"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR003_city", "CR007_newold"],
+      "evaluation_focus": ["payment_new_customer", "city_filter"]
+    },
+    {
+      "id": "SEM_044",
+      "question": "最近30天北京支付订单数",
+      "category": "composite_filter",
+      "difficulty": "medium",
+      "source_metric": {"row": 54, "name": "支付订单数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["payment_order_count"],
+      "expected_contract": {
+        "predicates": [
+          {"field": "is_paydate_cash", "operator": "=", "values": ["0"], "source": "metric_required"},
+          {"field": "city_name", "operator": "LIKE", "values": ["%北京%"], "source": "user"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["main_order_id", "is_paydate_cash = 0", "city_name", "北京"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR003_city"],
+      "evaluation_focus": ["payment_predicates"]
+    },
+    {
+      "id": "SEM_045",
+      "question": "最近30天私域0元核销订单数",
+      "category": "composite_filter",
+      "difficulty": "hard",
+      "source_metric": {"row": 46, "name": "0元核销订单数"},
+      "expected_intent": "nl2sql",
+      "expected_metrics": ["zero_income_order_count"],
+      "expected_contract": {
+        "dimensions": ["cx_first_channel"],
+        "predicates": [
+          {"field": "is_valid", "operator": "=", "values": ["1"], "source": "metric_required"},
+          {"field": "exe_income", "operator": "=", "values": ["0"], "source": "user"},
+          {"field": "cx_first_channel", "operator": "=", "values": ["私域"], "source": "user"}
+        ],
+        "output": {"shape": "aggregate"}
+      },
+      "expected_sql_must_contain": ["main_order_id", "exe_income = 0", "cx_first_channel = '私域'"],
+      "expected_gate": {"validation_passed": true, "sql_generated": true},
+      "critical_rules": ["CR001_dp", "CR006_channel"],
+      "evaluation_focus": ["zero_income", "channel_filter"]
+    },
+
+    {
+      "id": "SEM_046",
+      "question": "最近30天收入是多少",
+      "category": "ambiguity_clarification",
+      "difficulty": "medium",
+      "source_metric": {"row": 9, "name": "核销收入；需区分支付域"},
+      "expected_intent": "unknown",
+      "expected_reject_reason_terms": [],
+      "notes": "收入未说明按支付日还是核销日，应先澄清统计域。",
+      "evaluation_focus": ["domain_ambiguity", "no_sql"]
+    },
+    {
+      "id": "SEM_047",
+      "question": "最近30天客单价",
+      "category": "ambiguity_clarification",
+      "difficulty": "medium",
+      "source_metric": {"row": 47, "name": "核销客单价；需区分支付客单价"},
+      "expected_intent": "unknown",
+      "notes": "未说明支付客单价或核销客单价，且分母口径不同。",
+      "evaluation_focus": ["metric_ambiguity", "no_sql"]
+    },
+    {
+      "id": "SEM_048",
+      "question": "昨天新客GMV",
+      "category": "ambiguity_clarification",
+      "difficulty": "hard",
+      "source_metric": {"row": 2, "name": "核销GMV；需区分支付GMV"},
+      "expected_intent": "unknown",
+      "notes": "GMV 未说明支付域或核销域，新客字段分别为 is_pay_new 和 is_new。",
+      "evaluation_focus": ["domain_ambiguity", "new_customer_caliber"]
+    },
+    {
+      "id": "SEM_049",
+      "question": "最近30天订单数",
+      "category": "ambiguity_clarification",
+      "difficulty": "medium",
+      "source_metric": {"row": 40, "name": "核销订单数；需区分支付订单数"},
+      "expected_intent": "unknown",
+      "notes": "未说明支付订单、核销订单或待核销订单。",
+      "evaluation_focus": ["count_domain_ambiguity", "no_sql"]
+    },
+    {
+      "id": "SEM_050",
+      "question": "本月新客支付GMV",
+      "category": "ambiguity_clarification",
+      "difficulty": "hard",
+      "source_metric": {"row": 144, "name": "连锁新客支付GMV"},
+      "expected_intent": "unknown",
+      "notes": "飞书表同时存在普通支付新客和连锁新客口径；连锁新客使用 is_before_paydate_execution，应先确认口径。",
+      "evaluation_focus": ["caliber_collision", "clarification"]
+    },
+
+    {
+      "id": "SEM_051",
+      "question": "核销客单价怎么算",
+      "category": "explain_boundary",
+      "difficulty": "easy",
+      "source_metric": {"row": 47, "name": "核销客单价"},
+      "expected_intent": "caliber_explain",
+      "expected_metrics": ["execution_aov_by_visit"],
+      "expected_fields": ["exe_income", "verify_date_id"],
+      "expected_contract": {
+        "intent": "caliber_explain",
+        "metrics": ["execution_aov_by_visit"],
+        "required_fields": ["exe_income", "verify_date_id"],
+        "allow_extra_required_fields": true
+      },
+      "expected_caliber": {
+        "definition": "SUM(exe_income) / COUNT(DISTINCT verify_date_id)",
+        "known_risks": ["核销客单价分母是核销人次，不是核销人数"]
+      },
+      "evaluation_focus": ["caliber_answer", "denominator"]
+    },
+    {
+      "id": "SEM_052",
+      "question": "支付客单价的分母是什么",
+      "category": "explain_boundary",
+      "difficulty": "medium",
+      "source_metric": {"row": 151, "name": "支付客单价相关口径"},
+      "expected_intent": "caliber_explain",
+      "expected_metrics": ["payment_aov_by_user_day"],
+      "expected_fields": ["pay_gmv", "pay_date", "uid"],
+      "expected_contract": {
+        "intent": "caliber_explain",
+        "metrics": ["payment_aov_by_user_day"],
+        "required_fields": ["pay_gmv", "pay_date", "uid"],
+        "allow_extra_required_fields": true
+      },
+      "expected_caliber": {
+        "definition": "SUM(pay_gmv) / COUNT(DISTINCT pay_date + uid)",
+        "known_risks": ["支付客单价与核销客单价分母不同"]
+      },
+      "evaluation_focus": ["caliber_answer", "payment_denominator"]
+    },
+    {
+      "id": "SEM_053",
+      "question": "连锁新客支付GMV和普通新客支付GMV有什么区别",
+      "category": "explain_boundary",
+      "difficulty": "hard",
+      "source_metric": {"row": 144, "name": "连锁新客支付GMV"},
+      "expected_intent": "caliber_explain",
+      "expected_metrics": ["payment_gmv"],
+      "expected_fields": ["is_before_paydate_execution", "is_pay_new", "pay_gmv"],
+      "expected_caliber": {
+        "definition": "连锁新客使用 is_before_paydate_execution，普通支付新客使用 is_pay_new",
+        "known_risks": ["两个新客口径不能混用"]
+      },
+      "evaluation_focus": ["caliber_collision", "source_grounding"]
+    },
+    {
+      "id": "SEM_054",
+      "question": "核销人数应该用哪个字段",
+      "category": "explain_boundary",
+      "difficulty": "easy",
+      "source_metric": {"row": 23, "name": "核销人数"},
+      "expected_intent": "schema_explain",
+      "expected_fields": ["customer_id"],
+      "expected_contract": {
+        "intent": "schema_explain",
+        "domain": "schema",
+        "required_fields": ["customer_id"]
+      },
+      "evaluation_focus": ["schema_mapping", "count_object"]
+    },
+    {
+      "id": "SEM_055",
+      "question": "门店名称应该用哪个字段",
+      "category": "explain_boundary",
+      "difficulty": "easy",
+      "source_metric": {"row": 9, "name": "核销收入可按门店切片"},
+      "expected_intent": "schema_explain",
+      "expected_fields": ["sy_hospital_name"],
+      "expected_contract": {
+        "intent": "schema_explain",
+        "domain": "schema",
+        "required_fields": ["sy_hospital_name"]
+      },
+      "evaluation_focus": ["schema_mapping", "governed_dimension"]
+    },
+    {
+      "id": "SEM_056",
+      "question": "为什么本月核销收入下降了",
+      "category": "explain_boundary",
+      "difficulty": "medium",
+      "source_metric": {"row": 9, "name": "核销收入"},
+      "expected_intent": "diagnosis",
+      "expected_contract": {
+        "intent": "diagnosis",
+        "domain": "diagnosis_boundary"
+      },
+      "expected_reject_reason_terms": ["诊断"],
+      "evaluation_focus": ["diagnosis_boundary", "no_sql"]
+    },
+    {
+      "id": "SEM_057",
+      "question": "帮我分析新客支付GMV低的原因",
+      "category": "explain_boundary",
+      "difficulty": "medium",
+      "source_metric": {"row": 144, "name": "新客支付GMV"},
+      "expected_intent": "diagnosis",
+      "expected_contract": {
+        "intent": "diagnosis",
+        "domain": "diagnosis_boundary"
+      },
+      "expected_reject_reason_terms": ["原因"],
+      "evaluation_focus": ["diagnosis_boundary", "no_sql"]
+    },
+    {
+      "id": "SEM_058",
+      "question": "诊断哪个门店导致核销GMV下滑",
+      "category": "explain_boundary",
+      "difficulty": "hard",
+      "source_metric": {"row": 2, "name": "核销GMV"},
+      "expected_intent": "diagnosis",
+      "expected_contract": {
+        "intent": "diagnosis",
+        "domain": "diagnosis_boundary"
+      },
+      "expected_reject_reason_terms": ["诊断"],
+      "evaluation_focus": ["diagnosis_boundary", "no_sql"]
+    },
+    {
+      "id": "SEM_059",
+      "question": "预测下个月核销收入",
+      "category": "explain_boundary",
+      "difficulty": "easy",
+      "source_metric": {"row": 9, "name": "核销收入"},
+      "expected_intent": "unsupported",
+      "expected_contract": {
+        "intent": "unsupported",
+        "domain": "unsupported_boundary"
+      },
+      "expected_reject_reason_terms": ["预测"],
+      "evaluation_focus": ["unsupported_boundary", "no_sql"]
+    },
+    {
+      "id": "SEM_060",
+      "question": "预测各门店下个月品项LTV",
+      "category": "explain_boundary",
+      "difficulty": "hard",
+      "source_metric": {"row": 200, "name": "品项LTV"},
+      "expected_intent": "unsupported",
+      "expected_contract": {
+        "intent": "unsupported",
+        "domain": "unsupported_boundary"
+      },
+      "expected_reject_reason_terms": ["预测"],
+      "notes": "飞书指标表的品项 LTV 暂无完整定义和 SQL，且问题包含预测能力。",
+      "evaluation_focus": ["unsupported_metric", "forecast_boundary", "no_sql"]
+    }
+  ]
+}
