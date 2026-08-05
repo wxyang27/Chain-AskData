@@ -15,6 +15,7 @@ QUERY_PLAN_COT_SYSTEM_PROMPT = """你是 Chain-AskData 的数据分析规划助�
    time_type 从以下取值：yesterday / this_week / last_30d / last_90d / last_60d / as_of_yesterday。
    dimensions 用中文业务名（如 门店、渠道）。
    top_n 有 TopN 需求时填数字，否则为 null。
+10. 如果用户问题是省略追问，可参考记忆上下文补足上一轮已确认的时间、指标、筛选条件和输出粒度；不得使用记忆中没有明确出现的信息。
 
 四元组字段说明：
 - database：填写当前步骤需要访问的数据库名称。只能从可用数据库与 SchemaGraph 中选择；一个步骤只对应一个数据库。
@@ -37,6 +38,7 @@ def build_query_plan_cot_messages(
     question: str,
     schema_graph_text: str,
     capability_context_text: str = "",
+    conversation_context: str = "",
 ) -> list[dict[str, str]]:
     capability_section = (
         f"\n# 可用数据库与工具能力\n{capability_context_text}\n"
@@ -77,6 +79,9 @@ def build_query_plan_cot_messages(
 # 用户问题
 {question}
 
+# 记忆上下文
+{conversation_context or '无'}
+
 {capability_section}
 # SchemaGraph
 {schema_graph_text}
@@ -94,3 +99,46 @@ Additional time rules:
 - When the user says "本月", "这个月", or "当月", use this_month_mtd, meaning natural-month MTD from the first day of the current month through yesterday.
 - The corresponding business date window is: date_field >= DATETRUNC(CURRENT_DATE(), 'MONTH') AND date_field <= DATE_SUB(CURRENT_DATE(), 1). Never translate 本月 as last_30d.
 """
+
+
+FOLLOWUP_RESOLVER_SYSTEM_PROMPT = """你是 Chain-AskData 的追问上下文化助手。
+
+你的任务：判断当前用户问题是否依赖上一轮数据问题，并在必要时改写成一个完整、可独立检索和生成 SQL 的中文问题。
+
+必须遵守：
+1. 只补足记忆上下文中明确出现过的时间、指标、筛选范围、维度、TopN。
+2. 如果当前问题只是替换地区、城市、门店、品项、渠道、时间或指标，保留上一轮未被替换的条件。
+3. 不要生成 SQL。
+4. 不要编造记忆里没有的业务口径。
+5. 如果当前问题已经完整独立，resolved_question 必须等于原问题，is_follow_up=false。
+6. 仅输出 JSON object。
+"""
+
+
+def build_followup_resolver_messages(
+    *,
+    question: str,
+    base_question: str,
+    conversation_context: str = "",
+) -> list[dict[str, str]]:
+    user_prompt = f"""请输出 JSON：
+{{
+  "is_follow_up": true,
+  "resolved_question": "本月华东地区支付GMV",
+  "confidence": 0.9,
+  "reason": "replace_area"
+}}
+
+# 上一轮可继承的数据问题
+{base_question}
+
+# 当前用户问题
+{question}
+
+# 记忆上下文
+{conversation_context or "无"}
+"""
+    return [
+        {"role": "system", "content": FOLLOWUP_RESOLVER_SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]

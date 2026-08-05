@@ -64,6 +64,7 @@ class LLMQueryPlanCoTGenerator:
         question: str,
         schema_graph: SchemaGraph | None,
         fallback_steps: list[QueryPlanCoT],
+        conversation_context: str = "",
     ) -> LLMQueryPlanCoTResult:
         if not self.enabled:
             return LLMQueryPlanCoTResult(
@@ -87,6 +88,7 @@ class LLMQueryPlanCoTGenerator:
             question=question,
             schema_graph_text=schema_graph.schema_graph_text,
             capability_context_text=self.capability_context.to_prompt_context(),
+            conversation_context=conversation_context,
         )
 
         # --- first attempt ---

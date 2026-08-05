@@ -9,3 +9,4 @@ python-dotenv>=1.1.0
 pytest>=9.0.0
 pyodps>=0.12.0
 lark-channel-sdk>=1.2.0
+numpy>=2.0.0

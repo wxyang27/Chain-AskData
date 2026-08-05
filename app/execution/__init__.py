@@ -13,15 +13,25 @@ from app.execution.capabilities import (
     create_default_capability_context,
 )
 from app.execution.factory import create_sql_executor
-from app.execution.objects import SqlExecutionRequest, SqlExecutionResult
+from app.execution.factory import MCPRouter, create_mcp_router
+from app.execution.objects import (
+    MCPExecutionRequest,
+    MCPExecutionResult,
+    SqlExecutionRequest,
+    SqlExecutionResult,
+)
 
 __all__ = [
     "CapabilityContext",
     "DatabaseCapability",
+    "MCPExecutionRequest",
+    "MCPExecutionResult",
+    "MCPRouter",
     "SqlExecutionRequest",
     "SqlExecutionResult",
     "SqlExecutor",
     "ToolCapability",
+    "create_mcp_router",
     "create_sql_executor",
     "create_default_capability_context",
 ]

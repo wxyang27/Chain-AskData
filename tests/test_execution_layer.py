@@ -1,7 +1,10 @@
-from app.execution.factory import create_sql_executor
+from app.askdata_pipeline.objects import PipelineTrace
+from app.askdata_pipeline.pipeline import AskDataPipeline
+from app.execution.factory import create_mcp_router, create_sql_executor
 from app.execution.maxcompute_executor import MaxComputeSqlExecutor
-from app.execution.objects import SqlExecutionRequest
+from app.execution.objects import MCPExecutionRequest, SqlExecutionRequest
 from app.execution.sqlite_executor import SQLiteSqlExecutor
+from app.sql.safety_gate import SqlSafetyResult
 
 
 def test_disabled_executor_skips_sql():
@@ -35,6 +38,66 @@ def test_mock_executor_returns_sample_rows():
     assert result.row_count == 2
     assert len(result.sample_rows) == 2
     assert "门店" in result.sample_rows[0]
+
+
+def test_mcp_router_routes_registered_database_to_executor():
+    router = create_mcp_router(
+        database="soyoung_dw",
+        executor=create_sql_executor("mock"),
+    )
+
+    result = router.execute(
+        MCPExecutionRequest(
+            database="soyoung_dw",
+            sql="SELECT sy_hospital_name AS 门店, SUM(exe_income) AS 核销收入 FROM t",
+            max_rows=10,
+        )
+    )
+
+    assert result.status == "success"
+    assert result.mode == "mock"
+    assert result.database == "soyoung_dw"
+    assert result.columns == ["门店", "核销收入"]
+
+
+def test_mcp_router_rejects_unregistered_database():
+    router = create_mcp_router(
+        database="soyoung_dw",
+        executor=create_sql_executor("disabled"),
+    )
+
+    result = router.execute(
+        MCPExecutionRequest(
+            database="soyoung_analysis",
+            sql="SELECT 1",
+        )
+    )
+
+    assert result.enabled is False
+    assert result.status == "blocked"
+    assert result.database == "soyoung_analysis"
+    assert "mcp_database_not_registered:soyoung_analysis" in result.error
+
+
+def test_pipeline_execution_stage_uses_mcp_router():
+    pipeline = AskDataPipeline.__new__(AskDataPipeline)
+    pipeline.executor = create_sql_executor("mock")
+    pipeline.mcp_router = create_mcp_router(executor=pipeline.executor)
+    trace = PipelineTrace(question="q")
+
+    result = pipeline._stage_sql_execution(
+        "SELECT sy_hospital_name AS 门店, SUM(exe_income) AS 核销收入 FROM t",
+        SqlSafetyResult(passed=True),
+        trace,
+        database="soyoung_dw",
+    )
+
+    stage = trace.stages[-1]
+    assert result.status == "success"
+    assert stage.inputs["mcp_router_enabled"] is True
+    assert stage.inputs["mcp_tool"] == "execute_sql"
+    assert stage.outputs["mcp_database"] == "soyoung_dw"
+    assert stage.outputs["mcp_executor_mode"] == "mock"
 
 
 def test_sqlite_executor_executes_local_select(tmp_path):

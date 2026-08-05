@@ -51,3 +51,29 @@ class SqlExecutionResult:
             "execution_ms": self.execution_ms,
             "dry_run": self.dry_run,
         }
+
+
+@dataclass
+class MCPExecutionRequest(SqlExecutionRequest):
+    """MCP-style execution request routed by database name."""
+
+
+@dataclass
+class MCPExecutionResult(SqlExecutionResult):
+    """MCP-style execution result returned by the execution router."""
+
+    @classmethod
+    def from_sql_result(cls, result: SqlExecutionResult) -> "MCPExecutionResult":
+        return cls(
+            enabled=result.enabled,
+            mode=result.mode,
+            status=result.status,
+            database=result.database,
+            sql=result.sql,
+            columns=list(result.columns),
+            sample_rows=list(result.sample_rows),
+            row_count=result.row_count,
+            error=result.error,
+            execution_ms=result.execution_ms,
+            dry_run=result.dry_run,
+        )

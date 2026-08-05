@@ -8,6 +8,7 @@ from app.models.query import (
     ValidationResult,
 )
 from app.askdata_pipeline.pipeline import AskDataPipeline
+from app.memory.conversation import get_default_memory_service
 from app.memory.objects import ConversationState
 from app.schema_graph.graph import SchemaGraph
 
@@ -25,6 +26,7 @@ class AnswerComposer:
 
     def __init__(self):
         self.pipeline = AskDataPipeline()
+        self.memory = get_default_memory_service()
         # Keep metric_registry reference for explain notes
         self.planner = self.pipeline.planner
 
@@ -34,13 +36,27 @@ class AnswerComposer:
         *,
         session_id: str = "",
         use_memory: bool = True,
+        user_id: str = "",
+        enable_long_term: bool = False,
+        long_term_top_k: int | None = None,
         memory_states_override: list[ConversationState] | None = None,
     ) -> QueryResponse:
+        resolved_user_id = user_id or session_id
+        memory_context = None
+        if use_memory and session_id and resolved_user_id:
+            memory_context = self.memory.begin_user_turn(
+                user_id=resolved_user_id,
+                session_id=session_id,
+                query=question,
+                enable_long_term=enable_long_term,
+                long_term_top_k=long_term_top_k,
+            )
         result = self.pipeline.run(
             question,
             session_id=session_id,
             use_memory=use_memory,
             memory_states_override=memory_states_override,
+            conversation_context=memory_context,
         )
         memory_resolution = result.memory_resolution
         resolved_question = (
@@ -53,7 +69,7 @@ class AnswerComposer:
         if result.intent_route and (
             result.intent_route.intent != "nl2sql" or result.intent_route.is_ambiguous
         ):
-            return self._compose_explain_response(
+            response = self._compose_explain_response(
                 question,
                 result.retrieval_context,
                 result.schema_graph,
@@ -63,9 +79,17 @@ class AnswerComposer:
                 session_id=session_id,
                 resolved_question=resolved_question,
                 memory_resolution=memory_resolution.to_dict() if memory_resolution else {},
+                memory_context=memory_context.to_dict() if memory_context else {},
             )
+            self._record_memory_response(
+                user_id=resolved_user_id,
+                session_id=session_id,
+                response=response,
+                message_type="text",
+            )
+            return response
 
-        return QueryResponse(
+        response = QueryResponse(
             project="Chain-AskData",
             question_summary=f"你想查询：{resolved_question}",
             original_question=question,
@@ -77,6 +101,7 @@ class AnswerComposer:
                 if memory_resolution
                 else {}
             ),
+            memory_context=memory_context.to_dict() if memory_context else {},
             query_plan=result.query_plan,
             sql=result.final_sql,
             validation=result.validation,
@@ -111,6 +136,52 @@ class AnswerComposer:
             ),
             repair_attempt=result.repair_attempt or {},
             execution_result=_execution_to_dict(result.execution_result),
+        )
+        self._record_memory_response(
+            user_id=resolved_user_id,
+            session_id=session_id,
+            response=response,
+            message_type="sql_result",
+        )
+        return response
+
+    def save_result_to_personal_knowledge_base(self, *, user_id: str, result) -> object:
+        return self.memory.save_pipeline_result(user_id=user_id, result=result)
+
+    def _record_memory_response(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        response: QueryResponse,
+        message_type: str,
+    ) -> None:
+        if not user_id or not session_id:
+            return
+        content = response.question_summary
+        if response.sql:
+            content = f"{content}\nSQL:\n{response.sql}"
+        payload = {
+            "original_question": response.original_question,
+            "resolved_question": response.resolved_question,
+            "sql": response.sql,
+            "sql_source": response.sql_source,
+            "template_id": response.query_plan.template_id,
+            "execution_status": response.execution_status,
+            "sample_rows": response.sample_rows,
+            "row_count": response.row_count,
+        }
+        self.memory.record_assistant_message(
+            user_id=user_id,
+            session_id=session_id,
+            content=content,
+            message_type=message_type,
+            payload=payload,
+            metadata={
+                "template_id": response.query_plan.template_id,
+                "sql_source": response.sql_source,
+                "execution_status": response.execution_status,
+            },
         )
 
 
@@ -215,6 +286,7 @@ class AnswerComposer:
         session_id: str = "",
         resolved_question: str = "",
         memory_resolution: dict | None = None,
+        memory_context: dict | None = None,
     ) -> QueryResponse:
         notes = self._build_explain_notes(question, retrieval_context, route_result)
         is_non_executable = route_result.intent in {"unknown", "unsupported", "diagnosis"}
@@ -236,6 +308,7 @@ class AnswerComposer:
             session_id=session_id,
             memory_used=bool(memory_resolution and memory_resolution.get("used_memory")),
             memory_resolution=memory_resolution or {},
+            memory_context=memory_context or {},
             query_plan=QueryPlan(
                 intent=route_result.intent,
                 business_domain="连锁经管-口径与Schema解释",

@@ -50,5 +50,8 @@ def query(request: QueryRequest) -> QueryResponse:
     return composer.compose(
         request.question,
         session_id=request.session_id,
+        user_id=request.user_id,
         use_memory=request.use_memory,
+        enable_long_term=request.enable_long_term,
+        long_term_top_k=request.long_term_top_k,
     )

@@ -10,13 +10,15 @@ from time import perf_counter
 from typing import Any
 
 from app.core.config import settings
-from app.execution.factory import create_sql_executor
-from app.execution.objects import SqlExecutionRequest, SqlExecutionResult
+from app.execution.factory import create_mcp_router, create_sql_executor
+from app.execution.objects import MCPExecutionRequest, SqlExecutionResult
+from app.followup import FollowUpResolver
 from app.reflection.eval_backfill import EvalBackfillWriter
 from app.reflection.repair_policy import RepairPolicy, RepairStrategy
 from app.reflection.result_validator import ResultValidationResult, ResultValidator
 from app.reflection.semantic_rebuilder import SemanticSqlRebuilder
 from app.memory.objects import ConversationState, MemoryResolution
+from app.memory.conversation import memory_context_preview
 from app.memory.rewriter import QuestionRewriter
 from app.memory.store import InMemoryConversationStore, get_default_memory_store
 from app.cot_planning.intent_router import IntentRouter, IntentRouteResult
@@ -58,6 +60,7 @@ class AskDataPipeline:
         self,
         memory_store: InMemoryConversationStore | None = None,
         question_rewriter: QuestionRewriter | None = None,
+        followup_resolver: FollowUpResolver | None = None,
     ):
         # --- services ---
         self.knowledge_search = KnowledgeSearchService()
@@ -96,9 +99,11 @@ class AskDataPipeline:
         self.semantic_rebuilder = SemanticSqlRebuilder(self.generator)
         self.memory_store = memory_store or get_default_memory_store()
         self.question_rewriter = question_rewriter or QuestionRewriter()
+        self.followup_resolver = followup_resolver or FollowUpResolver()
 
         # --- SQL execution (disabled → mock/sqlite/maxcompute) ---
         self.executor = create_sql_executor()
+        self.mcp_router = create_mcp_router(executor=self.executor)
 
     # ------------------------------------------------------------------
     # public entry point
@@ -111,6 +116,7 @@ class AskDataPipeline:
         session_id: str = "",
         use_memory: bool = True,
         memory_states_override: list[ConversationState] | None = None,
+        conversation_context: Any | None = None,
     ) -> PipelineRunResult:
         trace = PipelineTrace(
             question=question,
@@ -122,6 +128,7 @@ class AskDataPipeline:
             session_id=session_id,
             use_memory=use_memory,
             memory_states_override=memory_states_override,
+            conversation_context=conversation_context,
             trace=trace,
         )
         working_question = memory_resolution.resolved_question
@@ -153,11 +160,19 @@ class AskDataPipeline:
             )
 
         query_plan = self._stage_query_plan(
-            working_question, retrieval_context, schema_graph, semantic_contract, trace,
+            working_question,
+            retrieval_context,
+            schema_graph,
+            semantic_contract,
+            trace,
+            conversation_context=conversation_context,
         )
         template_sql = self._stage_template_sql(query_plan, schema_graph, trace)
         llm_sql, llm_sql_validation, llm_sql_detail = self._stage_llm_sql(
-            query_plan, schema_graph, trace,
+            query_plan,
+            schema_graph,
+            trace,
+            conversation_context=conversation_context,
         )
         final_sql, sql_source, llm_not_adopted_reason = self._stage_sql_selection(
             template_sql, llm_sql, llm_sql_validation, llm_sql_detail, trace,
@@ -229,16 +244,6 @@ class AskDataPipeline:
                     *safety_result.errors,
                 ]
             ))
-        if safety_result.passed:
-            self._save_memory_state(
-                session_id=session_id,
-                original_question=question,
-                resolved_question=working_question,
-                query_plan=query_plan,
-                final_sql=final_sql,
-                use_memory=use_memory,
-            )
-
         trace.final_sql_source = sql_source
         trace.final_intent = route_result.intent
         trace.final_template_id = query_plan.template_id
@@ -277,6 +282,7 @@ class AskDataPipeline:
         session_id: str,
         use_memory: bool,
         memory_states_override: list[ConversationState] | None = None,
+        conversation_context: Any | None = None,
         trace: PipelineTrace,
     ) -> MemoryResolution:
         t0 = _now_ms()
@@ -288,26 +294,59 @@ class AskDataPipeline:
                 "question": question,
             },
         )
-        state_window = (
-            list(memory_states_override)
-            if memory_states_override is not None
-            else (self.memory_store.get_window(session_id) if session_id else [])
+        context_text = (
+            conversation_context.to_prompt_context()
+            if conversation_context and hasattr(conversation_context, "to_prompt_context")
+            else ""
         )
-        resolution = self.question_rewriter.resolve(
+        has_prior_context = False
+        if conversation_context:
+            short_term = getattr(conversation_context, "short_term", None)
+            has_prior_context = bool(
+                getattr(short_term, "summary", None)
+                or len(getattr(short_term, "messages", []) or []) > 1
+                or getattr(conversation_context, "long_term_hits", [])
+            )
+        followup_result = self.followup_resolver.resolve(
             question,
-            state_window,
-            session_id=session_id,
+            conversation_context=conversation_context,
             enabled=use_memory,
+        )
+        resolution = MemoryResolution(
+            original_question=question,
+            resolved_question=followup_result.resolved_question,
+            session_id=session_id,
+            used_memory=bool(followup_result.used_memory or (use_memory and has_prior_context)),
+            is_follow_up=followup_result.is_follow_up,
+            reason=followup_result.reason or (
+                "memory_context_loaded"
+                if use_memory and context_text
+                else ("memory_disabled" if not use_memory else "no_memory_context")
+            ),
+            memory_window_size=(
+                len(getattr(getattr(conversation_context, "short_term", None), "messages", []) or [])
+                if conversation_context
+                else 0
+            ),
+            selected_turn_id=followup_result.selected_message_id,
         )
         stage.outputs = {
             "used_memory": resolution.used_memory,
             "is_follow_up": resolution.is_follow_up,
             "resolved_question": resolution.resolved_question,
             "reason": resolution.reason,
+            "followup_confidence": followup_result.confidence,
+            "followup_base_question": followup_result.base_question,
+            "followup_llm_used": followup_result.llm_used,
             "memory_window_size": resolution.memory_window_size,
             "selected_turn_id": resolution.selected_turn_id,
-            "has_previous_state": bool(state_window),
+            "has_previous_state": False,
             "override_memory": memory_states_override is not None,
+            "target_memory_context": (
+                memory_context_preview(conversation_context)
+                if conversation_context
+                else {}
+            ),
         }
         stage.summary = (
             f"used={resolution.used_memory} follow_up={resolution.is_follow_up}"
@@ -508,6 +547,7 @@ class AskDataPipeline:
         schema_graph: SchemaGraph,
         semantic_contract,
         trace: PipelineTrace,
+        conversation_context: Any | None = None,
     ) -> QueryPlan:
         t0 = _now_ms()
         stage = PipelineStageLog(
@@ -519,6 +559,11 @@ class AskDataPipeline:
             retrieval_context=retrieval_context,
             schema_graph=schema_graph,
             semantic_contract=semantic_contract,
+            conversation_context=(
+                conversation_context.to_prompt_context()
+                if conversation_context and hasattr(conversation_context, "to_prompt_context")
+                else ""
+            ),
         )
         stage.outputs = {
             "intent": plan.intent,
@@ -571,6 +616,7 @@ class AskDataPipeline:
         query_plan: QueryPlan,
         schema_graph: SchemaGraph,
         trace: PipelineTrace,
+        conversation_context: Any | None = None,
     ) -> tuple[str, LlmSqlValidation, LlmSqlResultModel]:
         t0 = _now_ms()
         stage = PipelineStageLog(
@@ -585,6 +631,11 @@ class AskDataPipeline:
             schema_graph=schema_graph,
             question=query_plan.original_question,
             semantic_contract=query_plan.semantic_contract,
+            conversation_context=(
+                conversation_context.to_prompt_context()
+                if conversation_context and hasattr(conversation_context, "to_prompt_context")
+                else ""
+            ),
         )
         validation = LlmSqlValidation()
         if result.generated:
@@ -854,6 +905,8 @@ class AskDataPipeline:
                 "mode": self.executor.mode,
                 "enabled": self.executor.enabled,
                 "gate_passed": safety_result.passed,
+                "mcp_router_enabled": True,
+                "mcp_tool": "execute_sql",
             },
         )
         if safety_result.passed:
@@ -880,6 +933,9 @@ class AskDataPipeline:
             "columns": result.columns,
             "row_count": result.row_count,
             "sample_row_count": len(result.sample_rows),
+            "mcp_database": database,
+            "mcp_tool": "execute_sql",
+            "mcp_executor_mode": result.mode,
         }
         if result.error:
             stage.errors.append(result.error)
@@ -1244,14 +1300,15 @@ class AskDataPipeline:
                 safety_errors=safety_result.errors,
             )
 
-        request = SqlExecutionRequest(
+        self._ensure_default_mcp_executor_registered(database)
+        request = MCPExecutionRequest(
             sql=sql,
             database=database,
             mode=self.executor.mode,
             timeout_seconds=settings.execution_timeout_seconds,
             max_rows=settings.execution_max_rows,
         )
-        return self.executor.execute(request)
+        return self.mcp_router.execute(request)
 
     def _validate_sql(
         self,
@@ -1299,6 +1356,11 @@ class AskDataPipeline:
             if database:
                 return database
         return settings.odps_project_name or "soyoung_dw"
+
+    def _ensure_default_mcp_executor_registered(self, database: str) -> None:
+        default_database = settings.odps_project_name or "soyoung_dw"
+        if database == default_database:
+            self.mcp_router.register_executor(database, self.executor)
 
     def _save_memory_state(
         self,

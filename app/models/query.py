@@ -8,7 +8,10 @@ class QueryRequest(BaseModel):
 
     question: str = Field(..., min_length=1, description="用户自然语言问题")
     session_id: str = Field("", description="会话 ID；传入后启用短期记忆")
+    user_id: str = Field("", description="用户 ID；飞书场景使用 sender_id")
     use_memory: bool = Field(True, description="是否使用短期记忆补全追问")
+    enable_long_term: bool = Field(False, description="是否启用个人长期记忆召回")
+    long_term_top_k: int = Field(5, ge=1, le=20, description="长期记忆召回条数")
 
 
 class MetricPlan(BaseModel):
@@ -253,6 +256,7 @@ class QueryResponse(BaseModel):
     session_id: str = ""
     memory_used: bool = False
     memory_resolution: dict[str, Any] = Field(default_factory=dict)
+    memory_context: dict[str, Any] = Field(default_factory=dict)
     query_plan: QueryPlan
     sql: str
     validation: ValidationResult

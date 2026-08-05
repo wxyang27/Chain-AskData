@@ -56,7 +56,7 @@ Additional business semantic rules:
 - If the question explicitly compares 私域/公域/老带新, add cx_first_channel IN ('私域','公域','老带新') instead of grouping all channels.
 - Business date windows for executed_date/pay_date must end at DATE_SUB(CURRENT_DATE(), 1). Never use executed_date <= CURRENT_DATE() or pay_date <= CURRENT_DATE().
 - For 本月 / this_month_mtd, business date windows must start at DATETRUNC(CURRENT_DATE(), 'MONTH') and end at DATE_SUB(CURRENT_DATE(), 1). Never translate 本月 as the last 30 days.
-- Short follow-ups that mention only a city/item/channel/time/TopN are already resolved into a complete question. Treat those values as hard filters, not optional grouping dimensions.
+- If the current question is a short follow-up, use the memory context to preserve previously confirmed time, metrics, filters, dimensions, and TopN. Only use facts explicitly present in memory context.
 """
 
 
@@ -94,6 +94,7 @@ class LLMSqlGenerator:
         schema_graph: SchemaGraph | None,
         question: str = "",
         semantic_contract: SemanticContract | None = None,
+        conversation_context: str = "",
     ) -> LLMSqlResult:
         if not self.enabled:
             return LLMSqlResult(error="llm_disabled")
@@ -107,6 +108,7 @@ class LLMSqlGenerator:
             schema_graph,
             question=question or schema_graph.query,
             semantic_contract=semantic_contract,
+            conversation_context=conversation_context,
         )
 
         try:
@@ -128,6 +130,7 @@ class LLMSqlGenerator:
         *,
         question: str = "",
         semantic_contract: SemanticContract | None = None,
+        conversation_context: str = "",
     ) -> list[dict[str, str]]:
         cot_text = json.dumps(
             [
@@ -163,6 +166,9 @@ class LLMSqlGenerator:
 
 # 补全后的用户问题
 {question or schema_graph.query}
+
+# 记忆上下文
+{conversation_context or '无'}
 
 # 必须落实的硬约束
 {hard_constraints}

@@ -28,6 +28,7 @@ from app.feishu_bot.formatter import (
 )
 from app.feishu_bot.intent import classify_bot_intent
 from app.memory.objects import ConversationState
+from app.memory.conversation import get_default_memory_service
 from app.memory.store import get_default_memory_store
 from app.reflection.user_feedback import (
     ReflectionFeedbackRecorder,
@@ -117,6 +118,7 @@ class CatDataFeishuBot:
         started = time.perf_counter()
         session_id = build_feishu_session_id(message)
         log_entry = build_log_entry(message, question)
+        user_id = log_entry.sender_id or session_id
         if not log_entry.sender_name:
             log_entry.sender_name = await self._resolve_sender_name(message, log_entry.sender_id)
         logger.info(
@@ -127,6 +129,7 @@ class CatDataFeishuBot:
             question,
         )
         if _is_memory_clear_command(question):
+            get_default_memory_service().clear_session(user_id=user_id, session_id=session_id)
             get_default_memory_store().clear(session_id)
             await self._reply(message, MEMORY_CLEARED_TEXT)
             log_entry.intent = "help"
@@ -199,6 +202,7 @@ class CatDataFeishuBot:
                 self.composer.compose,
                 question,
                 session_id=session_id,
+                user_id=user_id,
                 use_memory=settings.feishu_memory_enabled,
                 memory_states_override=memory_states_override,
             )
@@ -380,20 +384,7 @@ class CatDataFeishuBot:
         session_id: str,
         memory_states_override: list[ConversationState] | None = None,
     ) -> str:
-        if not settings.feishu_memory_enabled:
-            return question
-        state_window = (
-            list(memory_states_override)
-            if memory_states_override is not None
-            else get_default_memory_store().get_window(session_id)
-        )
-        resolution = self.composer.pipeline.question_rewriter.resolve(
-            question,
-            state_window,
-            session_id=session_id,
-            enabled=True,
-        )
-        return resolution.resolved_question or question
+        return question
 
     async def _fetch_message_content(self, message_id: str) -> str:
         if not message_id:

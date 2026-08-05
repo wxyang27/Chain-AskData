@@ -8,6 +8,7 @@
 API / Web
   -> AnswerComposer
   -> AskDataPipeline
+  -> Memory Resolution
   -> Knowledge Retrieval
   -> Semantic Contract
   -> Schema Retrieval / SchemaGraph
@@ -15,7 +16,7 @@ API / Web
   -> QueryPlanCoT
   -> Template SQL + LLM SQL
   -> SQL Safety Gate / Static Repair
-  -> Execution
+  -> MCP Router / Execution
   -> Result Validation / Repair Attempt
   -> QueryResponse
 ```
@@ -38,7 +39,19 @@ API / Web
 | `askdata_pipeline/objects.py` | PipelineRunResult、PipelineTrace、PipelineStageLog |
 | `askdata_pipeline/pipeline.py` | AskDataPipeline 主编排，每个 `_stage_*` 对应一个可观测阶段 |
 
-面试讲述时可以把 `askdata_pipeline/` 作为项目骨架核心：它回答“一个问题进来之后系统到底经历了哪些步骤”。
+`askdata_pipeline/` 是项目骨架核心：它定义一个问题进入系统后依次经过哪些阶段，以及每个阶段如何写入 trace。
+
+## 记忆与追问层
+
+| 模块 | 职责 |
+|---|---|
+| `memory/conversation.py` | 统一封装短期记忆和显式长期记忆，供入口层在每轮问答前后读写上下文 |
+| `memory/storage.py` | SQLite 存储原始消息、摘要和长期记忆 |
+| `memory/short_term.py` | 按 `user_id + session_id` 维护滑动窗口，并在窗口溢出后异步生成摘要 |
+| `memory/long_term.py` | 只在用户显式保存时写入个人长期记忆，并支持向量召回 |
+| `followup/resolver.py` | 在检索前做追问补全，把“那上海呢 / 本周呢 / top3 / 公域呢”解析为完整问题 |
+
+记忆层只负责提供上下文，不直接改 SQL。追问补全由 `FollowUpResolver` 在 `memory_resolution` 阶段完成；语义约束和 SQL 约束仍由后续 `semantic_contract`、模板 SQL、LLM SQL 和 Safety Gate 消费。
 
 ## 检索层
 
@@ -78,7 +91,7 @@ schema_graph 负责组织成可用的表字段关系图
 |---|---|
 | `sql_generation/` | SQL 生成层，包含确定性模板 SQL 与 LLM SQL |
 | `sql/` | SQL safety gate / validator / repairer |
-| `execution/` | SQL 执行层接口，支持 disabled/mock/sqlite/maxcompute 骨架 |
+| `execution/` | SQL 执行层接口，包含本地 MCP 风格 database router，支持 disabled/mock/sqlite/maxcompute |
 | `reflection/` | 执行结果校验、失败归因与修复策略，把执行反馈转成 reflection/repair/fallback 动作 |
 
 当前策略是双轨：
@@ -87,7 +100,8 @@ schema_graph 负责组织成可用的表字段关系图
 Template SQL 始终可用
 LLM SQL 只有通过 Safety Gate 才被采用
 失败时回退到 Template SQL
-Execution 默认 disabled；面试 Demo 可切 mock 返回样例结果
+Execution 默认 disabled；本地调试可切 mock 返回样例结果
+MCP Router 根据 `database` 找已注册 executor，未注册数据库直接 blocked
 Result Validation 负责检查执行失败、空结果、列缺失、全 NULL 和 TOP 形态
 Repair Attempt 负责静态修复和模板回退
 ```
@@ -120,13 +134,13 @@ Repair Attempt 负责静态修复和模板回退
 2. `answer/composer.py`：看最终响应如何组装。
 3. `askdata_pipeline/pipeline.py`：看完整主链路。
 4. `askdata_pipeline/objects.py`：看 trace 和 run result。
-5. `schema_indexing/README.md`：看离线索引层。
-6. `schema_retrieval/askdata_style_retriever.py`：看 SchemaGraph 如何生成。
-7. `cot_planning/planner.py`：看 QueryPlan / CoT 如何生成。
-8. `sql/README.md`：看 SQL 为什么能被采纳、修复或拒绝。
+5. `memory/conversation.py` 和 `followup/resolver.py`：看短期上下文如何进入追问补全。
+6. `schema_indexing/README.md`：看离线索引层。
+7. `schema_retrieval/askdata_style_retriever.py`：看 SchemaGraph 如何生成。
+8. `cot_planning/planner.py`：看 QueryPlan / CoT 如何生成。
+9. `sql/README.md`：看 SQL 为什么能被采纳、修复或拒绝。
+10. `execution/factory.py`：看 `MCPExecutionRequest` 如何按 database 路由到 executor。
 
-## 面试讲述版本
+## 开发者速读
 
-可以这样概括：
-
-> 我把自然语言取数拆成可观测 Pipeline。系统先通过 RAG 召回指标、字段、表和样例，再构建 SchemaGraph；随后用语义契约和 QueryPlanCoT 约束模型理解，最后生成模板 SQL 和 LLM SQL。LLM SQL 不是直接采用，而是经过 SQL Safety Gate 和静态修复，失败时回退到模板 SQL。这样兼顾了业务口径准确性和 LLM 泛化能力。
+主链路的核心边界是：记忆层负责补齐“当前问题是什么”，语义层负责把问题变成标准指标和维度约束，检索层负责给出可信 schema 证据，规划层负责生成可审计 QueryPlan，SQL 层负责生成候选并过门禁，执行层只消费已校验的 `database + sql`，Reflection 负责把执行反馈转成可归因、可修复、可回灌的结果。

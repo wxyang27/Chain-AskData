@@ -38,14 +38,20 @@ class FakeComposer:
         question: str,
         *,
         session_id: str = "",
+        user_id: str = "",
         use_memory: bool = True,
+        enable_long_term: bool = False,
+        long_term_top_k: int | None = None,
         memory_states_override=None,
     ) -> QueryResponse:
         self.calls.append(
             {
                 "question": question,
                 "session_id": session_id,
+                "user_id": user_id,
                 "use_memory": use_memory,
+                "enable_long_term": enable_long_term,
+                "long_term_top_k": long_term_top_k,
                 "memory_states_override": memory_states_override,
             }
         )
@@ -149,7 +155,10 @@ def test_feishu_message_passes_session_id_and_enables_memory():
         {
             "question": "本月华东大区支付GMV",
             "session_id": "feishu:oc_group:ou_user",
+            "user_id": "ou_user",
             "use_memory": True,
+            "enable_long_term": False,
+            "long_term_top_k": None,
             "memory_states_override": None,
         }
     ]

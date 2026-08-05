@@ -72,7 +72,7 @@ Chain-AskData 是一个面向新氧连锁医美经营分析场景的 **Agentic T
 - 支持模板 SQL 与 LLM SQL 双路径
 - 支持语义层归一：将“支付金额 / 支付收入 / 收款 / 流水”归一到 `payment_gmv`，将“华北大区 / 华东地区 / 战区”归一到 `area_name`
 - 支持维度排行语义：将“门店top5 / 各门店TOP10 / 品项前10 / 城市排名前5”解析为 `output.shape=ranking`、标准维度字段和 `top_n`，避免把“门店top5”误识别为门店名称过滤
-- 支持短期记忆 delta：把追问解释为 `set_metrics`、`set_time_range`、`remove_dimensions`、`preserve` 等结构化动作，而不是简单拼接字符串
+- 支持追问槽位替换：把“那上海呢 / 本周呢 / top3 / 公域呢”等短追问补全为可独立检索的问题，而不是简单拼接字符串
 - 支持完整问题优先独立解析：当问题已具备“时间 + 指标 + 明确业务范围/分组范围”时，不进入追问继承，降低上下文污染
 
 ### 3.1.1 意图与能力边界
@@ -276,14 +276,15 @@ RERANK_MODEL=qwen3-rerank
 ```text
 app/
   askdata_pipeline/     主编排层：串起 RAG、规划、SQL、执行、反馈，记录 Pipeline Trace
-  memory/               短期记忆层：保存最近 3 轮结构化状态，完成追问补全和回指选择
+  memory/               记忆层：SQLite 原始消息、滑动窗口、异步摘要、显式长期记忆
+  followup/             追问补全层：在检索前完成时间、地区、城市、渠道、品项、TopN 等槽位替换
   cot_planning/         规划层：意图路由、语义契约、QueryPlan、QueryPlanCoT
   schema_indexing/      离线索引层：构建/加载 schema indexes，生成资产报告
   schema_retrieval/     在线检索层：召回字段/表/关系，组织 SchemaGraph 输入
   schema_graph/         Schema 图层：构建表字段关系图，做依赖字段闭包补全
   sql_generation/       SQL 生成层：模板 SQL + LLM SQL
   sql/                  SQL 治理层：validator、safety gate、static repairer、SQL formatter
-  execution/            SQL 执行层：disabled/mock/sqlite/maxcompute 执行路由
+  execution/            SQL 执行层：MCPExecutionRequest、database router、disabled/mock/sqlite/maxcompute executor
   reflection/           Reflection 层：结果校验、失败归因、修复/回退、eval 回灌、用户反馈事件
   api/                  API 层：FastAPI 路由，核心入口 /api/query
   feishu_bot/           飞书入口层：长连接机器人、意图分类、Card 2.0 回复、图表展示、反馈标签、Base 日志写入
@@ -375,18 +376,22 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8001
 http://127.0.0.1:8000
 ```
 
-### 7.6 终端调试短期记忆
+### 7.6 终端调试记忆与追问
 
-短期记忆使用进程内 dict 保存最近 3 轮结构化状态，形成轻量滑动窗口。传入同一个 `session_id` 后，可以支持换品项、换城市、换大区、换渠道、换排名、换时间、换指标域和去掉维度看整体等追问补全。
+记忆服务由 `ConversationMemoryService` 统一封装，底层使用 `SQLiteMemoryStore` 持久化原始消息、摘要和显式保存的长期记忆。`memory.db` 是 SQLite 文件，不是 ChromaDB；ChromaDB 仍用于 schema / metric / example 等知识检索资产。
+
+短期记忆会按 `user_id + session_id` 自动记录当前会话消息，并从最近消息中选择滑动窗口传给 `FollowUpResolver`。窗口之外的旧消息不阻塞主链路，会在后台异步生成摘要，后续作为较早上下文参与 prompt。传入同一个 `session_id` 后，可以支持换品项、换城市、换大区、换渠道、换排名、换时间、换指标域和去掉维度看整体等追问补全。
+
+长期记忆不自动写入，只有用户明确保存某次结果或内容时才进入个人长期记忆；召回时按 `user_id` 隔离，并且默认不参与主链路，避免把用户偏好或未确认口径误当成 SQL 约束。
 
 默认情况下，短追问继承最近一轮；只有用户明确说“回到/还是/刚才第一个/北京那个”等回指表达时，才从窗口中选择更早的匹配轮次。
 
-为了避免上下文污染，当前在追问补全前增加了一层独立问题边界判断：如果当前问题已经具备“时间 + 指标 + 明确业务范围/分组范围”，就按完整新问题处理，不继承上一轮过滤条件。例如上一轮是“本周华北大区核销收入”，下一轮用户问“昨天奇迹胶原核销收入”，系统会识别为独立问题，不会把 `华北大区` 带入；但“那上海呢”“top3”“本月”仍会进入 `FollowUpDelta` 补全。
+为了避免上下文污染，当前在追问补全前增加了一层独立问题边界判断：如果当前问题已经具备“时间 + 指标 + 明确业务范围/分组范围”，就按完整新问题处理，不继承上一轮过滤条件。例如上一轮是“本周华北大区核销收入”，下一轮用户问“昨天奇迹胶原核销收入”，系统会识别为独立问题，不会把 `华北大区` 带入；但“那上海呢”“top3”“本月”仍会进入 `FollowUpResolver` 补全。
 
-当前“明确业务范围”包括品项、城市、大区、门店、渠道、整体，也包括“各门店 / 各城市 / 各大区 / 各品项”这类分组范围和 `TOPN` 排名范围。这个判断属于框架内的小迭代：不改变 memory -> semantic -> retrieval -> planning 的主链路，只是在 memory resolution 前收紧是否继承上下文的边界。
+当前“明确业务范围”包括品项、城市、大区、门店、渠道、整体，也包括“各门店 / 各城市 / 各大区 / 各品项”这类分组范围和 `TOPN` 排名范围。这个判断不改变 memory -> semantic -> retrieval -> planning 的主链路，只是在 memory_resolution 阶段收紧是否继承上下文的边界。
 
 ```powershell
-python -m app.memory_cli --session local
+python memory_cli.py --session local
 ```
 
 示例：
@@ -401,13 +406,7 @@ AskData> 支付金额呢
 AskData> 不要门店了，看整体
 ```
 
-终端会输出原始问题、补全后的问题、是否使用记忆、窗口大小、继承轮次、`delta`、`template_id`、`sql_source` 和最终 SQL。模板 SQL 和 LLM SQL 都会在展示前按 `SELECT / FROM / JOIN / WHERE / AND / GROUP BY / ORDER BY / LIMIT` 等关键字做轻量换行，便于在 CLI、Web 和飞书卡片中复盘。`delta` 用于解释本轮追问的结构化动作，例如：
-
-```text
-operations: ["domain_switch_to_payment"]
-set_metrics: ["payment_gmv"]
-preserve: ["time_range", "city", "item", "dimensions", "top_n"]
-```
+终端会输出原始问题、补全后的当前问题、是否使用记忆、窗口大小、继承轮次、近期记忆、`template_id`、`sql_source`、LLM 门禁状态、执行状态和最终 SQL。模板 SQL 和 LLM SQL 都会在展示前按 `SELECT / FROM / JOIN / WHERE / AND / GROUP BY / ORDER BY / LIMIT` 等关键字做轻量换行，便于在 CLI、Web 和飞书卡片中复盘。
 
 开启 `LLM_ENABLED=true` 后，补全后的用户问题和结构化硬约束会同步进入 LLM SQL prompt；Safety Gate 会继续检查城市、品项、渠道、本月时间窗和 TopN/LIMIT 是否被保留。城市和品项名称要求使用 `REGEXP` 或 `LIKE` 模糊匹配，避免 `city_name = '杭州'` 无法命中 `杭州市` 这类标准名称；只有通过门禁的 LLM SQL 才会被采纳。LLM 返回的一行 SQL 会先经过后端 formatter 规范化换行，再进入响应对象和 trace，避免最终答案因为来源不同而展示风格不一致。
 
@@ -549,7 +548,7 @@ CatData 的飞书回复使用 Card 2.0，并针对经营数据场景做了轻量
 - 当前模式：展示最终 SQL 来源、LLM SQL 是否生成/采纳、执行模式和执行状态，避免问数结果变成黑盒。
 - SQL：放入 `SQL` 折叠面板，默认收起，并按 `SELECT / FROM / JOIN / WHERE / GROUP BY / ORDER BY / LIMIT` 等关键字格式化换行。
 - 反馈入口：默认展示 `口径不对 / 字段不对 / 结果异常 / SQL报错` 文本反馈标签；同事可回复对应标签进入 Reflection。按钮式反馈依赖飞书 card action callback，作为可选交互形态。
-- 闲聊或非问数问题：返回固定边界话术，说明 CatData 的定位和可支持的问题范围。
+- 闲聊或非问数问题：返回固定边界说明，说明 CatData 的定位和可支持的问题范围。
 - 卡片发送失败时：自动回退为 Markdown，保证用户仍能收到答案。
 
 ---
@@ -905,7 +904,7 @@ table_recall >= 85%
 - Rerank 模型可能受 DashScope 权限影响，未开通时会 fallback 到本地 reranker
 - 当前结果校验偏结构校验，真实数值正确性仍需要业务侧或数据侧进一步验证
 - 当前语义层是轻量实现，已覆盖核销、支付、待核销、升单、服务点、订单数、人数、人次、渠道、新老客、品项、城市、大区、TopN 和常见时间，但还不是完整指标词典；趋势、占比、复杂对比和诊断归因仍需要继续沉淀更多样例与规则
-- 当前短期记忆主要是最近 3 轮结构化滑动窗口，已加入独立问题边界判断，但暂未做长期用户偏好、组织级口径记忆和摘要压缩
+- 当前短期记忆已经使用 SQLite 原始消息、滑动窗口和异步摘要，但摘要内容仍以抽取式压缩为主；长期记忆只支持用户显式保存和个人召回，不自动改写指标口径
 - 当前 MCP 只实现能力边界和数据库路由思想，还没有抽象为标准 MCP Server
 - 当前飞书反馈默认采用文本标签降级入口；按钮式反馈依赖飞书后台 card action callback 配置，作为可选增强
 - 当前缺乏后训练，真实问答、采纳 SQL、修复轨迹和用户反馈还需要继续沉淀为 SFT / preference 数据
@@ -916,7 +915,7 @@ table_recall >= 85%
 
 短期：
 
-- 补齐长短期记忆：在现有 3 轮滑动窗口基础上，补充摘要压缩、用户偏好和组织级指标口径记忆
+- 稳定记忆消费边界：继续完善滑动窗口、摘要压缩、显式长期记忆保存入口和真实会话回归样例，避免长期偏好自动改写未确认指标口径
 - 继续迭代语义层：在已有核销、支付、待核销、服务点、订单数和 TopN 语义簇基础上，继续补趋势、占比、对比、异常诊断等更复杂的经营分析形态
 - 扩展 Reflection：在已有 failure taxonomy、semantic rebuild 和 eval backfill 基础上，继续补充更多真实失败样例和修复策略
 - 增加更多复杂组合问题到 golden eval 和 memory eval，尤其覆盖“删除过滤 + 新增维度”、独立问题误继承、引用回复上下文等真实飞书对话 case

@@ -46,6 +46,7 @@ class QueryPlanner:
         retrieval_context: RetrievalContext | None = None,
         schema_graph: SchemaGraph | None = None,
         semantic_contract: SemanticContract | None = None,
+        conversation_context: str = "",
     ) -> QueryPlan:
         # Template is always available as fallback
         demo_case = self._match_case(question, retrieval_context, semantic_contract)
@@ -66,6 +67,7 @@ class QueryPlanner:
             question=question,
             schema_graph=schema_graph,
             fallback_steps=rule_query_plan_cot,
+            conversation_context=conversation_context,
         )
         query_plan_cot = (
             llm_cot_result.steps

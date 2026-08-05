@@ -50,6 +50,10 @@ class Settings:
     llm_router_model: str = os.getenv("LLM_ROUTER_MODEL", "qwen-router")
     llm_validator_model: str = os.getenv("LLM_VALIDATOR_MODEL", "qwen-validator")
     llm_summary_model: str = os.getenv("LLM_SUMMARY_MODEL", "qwen-summary")
+    llm_followup_model: str = os.getenv(
+        "LLM_FOLLOWUP_MODEL",
+        os.getenv("LLM_THINKING_MODEL", os.getenv("LLM_COT_MODEL", "qwen-plus")),
+    )
 
     embedding_enabled: bool = _env_bool("EMBEDDING_ENABLED", False)
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "qwen-embedding")
@@ -113,6 +117,10 @@ class Settings:
     feishu_log_table_id: str = os.getenv("FEISHU_LOG_TABLE_ID", "")
     feishu_log_cli: str = os.getenv("FEISHU_LOG_CLI", "lark-cli")
     feishu_log_identity: str = os.getenv("FEISHU_LOG_IDENTITY", "user")
+
+    # --- Conversation memory ---
+    memory_db_path: str = os.getenv("MEMORY_DB_PATH", "runtime_data/memory.db")
+    memory_max_turns: int = _env_int("MEMORY_MAX_TURNS", 3)
 
     # --- Reflection eval backfill ---
     # Keep disabled by default: backfill writes candidate cases for human review,

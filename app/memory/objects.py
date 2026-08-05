@@ -6,7 +6,149 @@ summary compression into the main Text2SQL pipeline.
 """
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
+
+
+class MessageRole(str, Enum):
+    USER = "user"
+    ASSISTANT = "assistant"
+    SYSTEM = "system"
+
+
+class MemoryKind(str, Enum):
+    STRUCTURED = "structured"
+    UNSTRUCTURED = "unstructured"
+
+
+@dataclass(frozen=True)
+class MemoryMessage:
+    id: int
+    session_id: str
+    user_id: str
+    role: MessageRole
+    content: str
+    message_type: str = "text"
+    payload: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    token_count: int = 0
+    created_at: str = ""
+
+
+@dataclass(frozen=True)
+class ConversationSummary:
+    id: int
+    session_id: str
+    user_id: str
+    version: int
+    content: str
+    through_message_id: int
+    created_at: str = ""
+
+
+@dataclass(frozen=True)
+class ShortTermContext:
+    session_id: str
+    user_id: str
+    messages: list[MemoryMessage] = field(default_factory=list)
+    summary: ConversationSummary | None = None
+    summary_pending: bool = False
+
+    def to_prompt_context(self) -> str:
+        parts: list[str] = []
+        if self.summary and self.summary.content:
+            parts.extend(["[较早对话摘要]", self.summary.content])
+        if self.messages:
+            parts.append("[近期对话]")
+            for message in self.messages:
+                role = {
+                    MessageRole.USER: "用户",
+                    MessageRole.ASSISTANT: "助手",
+                    MessageRole.SYSTEM: "系统",
+                }[message.role]
+                parts.append(f"{role}：{message.content}")
+        return "\n".join(parts)
+
+
+@dataclass(frozen=True)
+class LongTermMemory:
+    id: str
+    user_id: str
+    kind: MemoryKind
+    summary: str
+    content: Any
+    metadata: dict[str, Any] = field(default_factory=dict)
+    embedding: Any = None
+    created_at: str = ""
+    updated_at: str = ""
+
+
+@dataclass(frozen=True)
+class MemoryHit:
+    memory: LongTermMemory
+    score: float
+    vector_score: float
+    rerank_score: float | None = None
+
+
+@dataclass(frozen=True)
+class ConversationMemoryContext:
+    short_term: ShortTermContext
+    long_term_hits: list[MemoryHit] = field(default_factory=list)
+    long_term_enabled: bool = False
+
+    def to_prompt_context(self) -> str:
+        parts: list[str] = []
+        short_text = self.short_term.to_prompt_context()
+        if short_text:
+            parts.append(short_text)
+        if self.long_term_enabled and self.long_term_hits:
+            parts.append("[个人知识库召回]")
+            for index, hit in enumerate(self.long_term_hits, start=1):
+                parts.append(f"{index}. {hit.memory.summary}")
+        return "\n".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "short_term": {
+                "session_id": self.short_term.session_id,
+                "user_id": self.short_term.user_id,
+                "message_count": len(self.short_term.messages),
+                "summary_pending": self.short_term.summary_pending,
+                "summary": (
+                    {
+                        "version": self.short_term.summary.version,
+                        "through_message_id": self.short_term.summary.through_message_id,
+                        "content": self.short_term.summary.content,
+                    }
+                    if self.short_term.summary
+                    else {}
+                ),
+                "messages": [
+                    {
+                        "id": message.id,
+                        "role": message.role.value,
+                        "content": message.content,
+                        "message_type": message.message_type,
+                        "created_at": message.created_at,
+                    }
+                    for message in self.short_term.messages
+                ],
+            },
+            "long_term_enabled": self.long_term_enabled,
+            "long_term_hits": [
+                {
+                    "id": hit.memory.id,
+                    "kind": hit.memory.kind.value,
+                    "summary": hit.memory.summary,
+                    "score": hit.score,
+                    "vector_score": hit.vector_score,
+                    "rerank_score": hit.rerank_score,
+                    "metadata": hit.memory.metadata,
+                }
+                for hit in self.long_term_hits
+            ],
+        }
 
 
 @dataclass

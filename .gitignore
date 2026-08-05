@@ -9,6 +9,7 @@ venv/
 chroma/
 data/
 logs/
+runtime_data/
 *.log
 .workbuddy/
 eval/eval_result_*.json
