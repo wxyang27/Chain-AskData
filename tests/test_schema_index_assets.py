@@ -6,7 +6,7 @@ from app.knowledge_importer.pipeline import PrimaryKnowledgeImporter
 
 def test_importer_writes_consolidated_assets_directory(tmp_path):
     result = PrimaryKnowledgeImporter().import_to_directory(
-        Path("docs/primary_knowledge"),
+        Path("knowledge/primary_knowledge"),
         tmp_path,
     )
 
@@ -36,7 +36,7 @@ def test_importer_writes_consolidated_assets_directory(tmp_path):
 
 def test_importer_writes_askdata_style_schema_indexes(tmp_path):
     PrimaryKnowledgeImporter().import_to_directory(
-        Path("docs/primary_knowledge"),
+        Path("knowledge/primary_knowledge"),
         tmp_path,
     )
 

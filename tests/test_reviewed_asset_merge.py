@@ -7,7 +7,7 @@ from app.knowledge_importer.chunker import load_generated_knowledge_chunks
 
 def test_importer_merges_reviewed_metric_and_field_assets(tmp_path):
     result = PrimaryKnowledgeImporter().import_to_directory(
-        Path("docs/primary_knowledge"),
+        Path("knowledge/primary_knowledge"),
         tmp_path,
     )
 
@@ -46,7 +46,7 @@ def test_importer_merges_reviewed_metric_and_field_assets(tmp_path):
 
 def test_generated_chunks_prefer_merged_reviewed_assets(tmp_path):
     PrimaryKnowledgeImporter().import_to_directory(
-        Path("docs/primary_knowledge"),
+        Path("knowledge/primary_knowledge"),
         tmp_path,
     )
 

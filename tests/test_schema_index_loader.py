@@ -8,7 +8,7 @@ from app.schema_indexing.loader import SchemaIndexLoader
 
 def test_schema_index_loader_loads_all_askdata_style_indexes(tmp_path):
     PrimaryKnowledgeImporter().import_to_directory(
-        Path("docs/primary_knowledge"),
+        Path("knowledge/primary_knowledge"),
         tmp_path,
     )
 

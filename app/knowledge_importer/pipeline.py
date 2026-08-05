@@ -9,7 +9,7 @@ from app.knowledge_importer.reviewed_yaml_loader import ReviewedYamlAssetLoader
 from app.schema_indexing.builder import SchemaIndexBuilder
 
 
-DEFAULT_SOURCE_DIR = Path("docs/primary_knowledge")
+DEFAULT_SOURCE_DIR = Path("knowledge/primary_knowledge")
 DEFAULT_OUTPUT_DIR = Path("knowledge/generated")
 
 

@@ -5,7 +5,7 @@ from app.knowledge_importer.pipeline import PrimaryKnowledgeImporter
 
 
 def test_imports_uploaded_primary_knowledge_into_structured_assets(tmp_path):
-    source_dir = Path("docs/primary_knowledge")
+    source_dir = Path("knowledge/primary_knowledge")
     assert source_dir.exists()
 
     result = PrimaryKnowledgeImporter().import_to_directory(source_dir, tmp_path)

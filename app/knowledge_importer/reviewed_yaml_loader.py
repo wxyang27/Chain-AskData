@@ -13,7 +13,7 @@ CORE_FIELDS_PATH = Path("knowledge/schema/core_fields.yaml")
 
 
 class ReviewedYamlAssetLoader:
-    """Load manually reviewed YAML assets from docs/primary_knowledge."""
+    """Load manually reviewed YAML assets from knowledge/primary_knowledge."""
 
     def load(self, source_dir: Path) -> dict[str, list[dict[str, Any]]]:
         metrics_reviewed = self._load_reviewed_metrics(

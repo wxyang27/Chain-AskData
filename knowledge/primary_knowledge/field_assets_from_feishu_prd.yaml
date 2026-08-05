@@ -3,7 +3,7 @@
 #   - 【PRD】APP数据看板 (H80FdR7wHo987bxgZvWcdTmsnch)
 #   - 【PRD】奇迹胶原品项经营看板 (DvgBwNM2yiS0CPkrh2Ic2kT9nqf)
 # 生成时间：2026-07-08
-# 审核状态：待审核 (放在 docs/primary_knowledge/ 供人工复核后合入 knowledge/schema/)
+# 审核状态：待审核 (放在 knowledge/primary_knowledge/ 供人工复核后合入 knowledge/schema/)
 # 
 # 说明：
 #   标注 [新增表] = core_tables.yaml 中尚未登记的表
